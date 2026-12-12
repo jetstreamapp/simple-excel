@@ -1399,4 +1399,17 @@ describe('failure propagation (EC-WRITER-FAILURE-STICKY)', () => {
     const failure = await rejection(() => sheet.writeRow([{ error: 'nope' } as unknown as CellInput]));
     await expect(sink.result()).rejects.toBe(failure);
   });
+
+  it('EC-ROW-SERIALIZED-SIZE: refuses a row that would serialize past 64 Mi characters instead of building it', async () => {
+    const sink = createSpySink();
+    const workbook = createWorkbookWriter(sink, { deterministic: true, strings: 'inline' });
+    const sheet = workbook.addSheet('Data');
+    await sheet.writeRow(['fits']);
+    const longest = 'x'.repeat(32_767);
+    const wide: string[] = Array.from({ length: 16_384 }, () => longest);
+    const failure = await rejection(() => sheet.writeRow(wide));
+    expect(failure).toMatchObject({ code: 'LIMIT_EXCEEDED', detail: { row: 2, maxRowChars: 64 * 1024 * 1024 } });
+    // The refusal is sticky, like every refused row.
+    expect(await rejection(() => sheet.writeRow(['after']))).toBe(failure);
+  });
 });

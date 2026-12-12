@@ -231,6 +231,25 @@ describe('toFile', () => {
     expect(failure).toMatchObject({ code: 'IO_ERROR', cause: expect.objectContaining({ code: 'ENOENT' }) });
   });
 
+  it('reports a path Node refuses outright as a sticky IO_ERROR, from the sink itself', async () => {
+    const sink = toFile(join(workingDirectory, 'nul\0byte.xlsx'));
+    const first = await failureOf(() => sink.write(new Uint8Array([1])));
+    expect(first).toMatchObject({ code: 'IO_ERROR', cause: expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }) });
+    expect(await failureOf(() => sink.write(new Uint8Array([2])))).toBe(first);
+    expect(await failureOf(() => sink.close())).toBe(first);
+    await sink.abort();
+  });
+
+  it('writes a target whose name is as long as the file system allows', async () => {
+    const directory = await freshDirectory('long-name');
+    const name = `${'n'.repeat(250)}.xlsx`;
+    const sink = toFile(join(directory, name));
+    // `.<name>.<random>.partial` would be 277 bytes, past the 255 a name may have, and fail with ENAMETOOLONG.
+    await sink.write(new Uint8Array([1, 2, 3]));
+    await sink.close();
+    expect(await listDirectory(directory)).toEqual([name]);
+  });
+
   it('writes 20 MiB in 64 KiB chunks byte for byte', async () => {
     const path = join(workingDirectory, 'large.bin');
     const chunk = repetitiveBytes(64 * KIB);
@@ -386,6 +405,47 @@ describe('toWritable', () => {
     await workbook.abort(new Error('the user cancelled'));
     await expect(pendingRow).rejects.toMatchObject({ code: 'ABORTED' });
     expect(writable.destroyed).toBe(true);
+  });
+
+  it('makes a Writable-alike that throws from write, end or destroy fail the same sticky way', async () => {
+    const listeners = new Map<string, Set<(error?: Error) => void>>();
+    const stub = (throwFrom: 'write' | 'end'): Parameters<typeof toWritable>[0] => ({
+      write(): boolean {
+        if (throwFrom === 'write') {
+          throw new Error('write blew up');
+        }
+        return true;
+      },
+      end(): void {
+        throw new Error('end blew up');
+      },
+      destroy(): void {
+        throw new Error('destroy blew up');
+      },
+      once(event: string, listener: (error?: Error) => void): void {
+        listeners.set(event, (listeners.get(event) ?? new Set()).add(listener));
+      },
+      off(event: string, listener: (error?: Error) => void): void {
+        listeners.get(event)?.delete(listener);
+      },
+    });
+
+    const writing = toWritable(stub('write'));
+    const writeFailure = await failureOf(() => writing.write(new Uint8Array([1])));
+    expect(writeFailure).toMatchObject({ code: 'IO_ERROR', cause: expect.objectContaining({ message: 'write blew up' }) });
+    expect(await failureOf(() => writing.write(new Uint8Array([1])))).toBe(writeFailure);
+    expect(await failureOf(() => writing.close())).toBe(writeFailure);
+
+    listeners.clear();
+    const ending = toWritable(stub('end'));
+    await ending.write(new Uint8Array([1]));
+    const endFailure = await failureOf(() => ending.close());
+    expect(endFailure).toMatchObject({ code: 'IO_ERROR', cause: expect.objectContaining({ message: 'end blew up' }) });
+    // The wait for 'finish' gave its listeners back: only the sink's own error and close subscriptions remain.
+    expect(listeners.get('finish')?.size ?? 0).toBe(0);
+    expect(listeners.get('error')?.size).toBe(1);
+    expect(listeners.get('close')?.size).toBe(1);
+    expect(await failureOf(() => ending.abort(new Error('give up')))).toBeUndefined();
   });
 
   it('destroys the stream on abort and refuses later writes', async () => {

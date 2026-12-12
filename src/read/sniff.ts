@@ -1,4 +1,4 @@
-import type { SniffResult } from '../types';
+import type { RandomAccessSource, SniffResult } from '../types';
 
 const ZIP_LOCAL_FILE_HEADER: readonly number[] = [0x50, 0x4b, 0x03, 0x04];
 /** An archive with no entries at all: the end-of-central-directory record is the whole file. */
@@ -44,6 +44,113 @@ function utf16leBytes(text: string): Uint8Array {
     bytes[i * 2 + 1] = code >>> 8;
   }
   return bytes;
+}
+
+const CFB_HEADER_BYTES = 512;
+const CFB_SECTOR_SHIFT_OFFSET = 30;
+const CFB_FIRST_DIRECTORY_SECTOR_OFFSET = 48;
+/** The header lists the first 109 FAT sectors; a file needing more (past 6.8 MB of 512-byte sectors) chains a DIFAT. */
+const CFB_HEADER_DIFAT_OFFSET = 76;
+const CFB_HEADER_DIFAT_ENTRIES = 109;
+const CFB_DIRECTORY_ENTRY_BYTES = 128;
+const CFB_ENTRY_NAME_LENGTH_OFFSET = 64;
+const CFB_ENTRY_TYPE_OFFSET = 66;
+const CFB_ENTRY_TYPE_STREAM = 2;
+/** Sector numbers from here up are markers (free, end of chain, FAT, DIFAT), never a sector. */
+const CFB_MAX_REGULAR_SECTOR = 0xffff_fffa;
+/** Directory sectors followed before giving up: 4,096 entries of 512-byte sectors, far past any Office document. */
+const CFB_MAX_DIRECTORY_SECTORS = 1024;
+
+/** A byte range of the file the directory walk needs and does not have. */
+export interface CfbByteRange {
+  readonly offset: number;
+  readonly length: number;
+}
+
+/**
+ * What a walk of a compound file's directory found: `'cfb-encrypted'` when a stream is named `EncryptedPackage`,
+ * `'cfb-legacy'` when the whole directory was read and none is, a byte range when the walk needs bytes it was not
+ * given, and `undefined` when the header or the chain makes no sense.
+ */
+export type CfbInspection = 'cfb-encrypted' | 'cfb-legacy' | CfbByteRange | undefined;
+
+/**
+ * Walk the directory chain of a compound file and look for a stream named `EncryptedPackage`, which every encrypted
+ * Office document has and no legacy workbook does. Only directory entries are compared: the same UTF-16 text inside
+ * a legacy workbook's cell data is not an encrypted package, and a directory that starts past the sniffed prefix is
+ * still found (EC-CFB-DIRECTORY-WALK).
+ *
+ * `bytesAt` hands over `length` bytes at `offset`, or `undefined` when it does not hold them; the walk then returns
+ * that range, so an async caller can fetch it and walk again.
+ */
+export function inspectCfb(bytesAt: (offset: number, length: number) => Uint8Array | undefined): CfbInspection {
+  const header = bytesAt(0, CFB_HEADER_BYTES);
+  if (header === undefined) {
+    return { offset: 0, length: CFB_HEADER_BYTES };
+  }
+  const headerView = new DataView(header.buffer, header.byteOffset, header.byteLength);
+  const sectorShift = headerView.getUint16(CFB_SECTOR_SHIFT_OFFSET, true);
+  if (sectorShift !== 9 && sectorShift !== 12) {
+    return undefined;
+  }
+  const sectorBytes = 2 ** sectorShift;
+  const fatEntriesPerSector = sectorBytes / 4;
+  const sectorOffset = (sector: number): number => (sector + 1) * sectorBytes;
+
+  let sector = headerView.getUint32(CFB_FIRST_DIRECTORY_SECTOR_OFFSET, true);
+  for (let visited = 0; visited < CFB_MAX_DIRECTORY_SECTORS; visited++) {
+    if (sector > CFB_MAX_REGULAR_SECTOR) {
+      // The chain ended (or was never there) without the stream turning up.
+      return visited === 0 ? undefined : 'cfb-legacy';
+    }
+    const directory = bytesAt(sectorOffset(sector), sectorBytes);
+    if (directory === undefined) {
+      return { offset: sectorOffset(sector), length: sectorBytes };
+    }
+    if (hasEncryptedPackageEntry(directory)) {
+      return 'cfb-encrypted';
+    }
+    const fatIndex = Math.floor(sector / fatEntriesPerSector);
+    if (fatIndex >= CFB_HEADER_DIFAT_ENTRIES) {
+      return undefined;
+    }
+    const fatSector = headerView.getUint32(CFB_HEADER_DIFAT_OFFSET + fatIndex * 4, true);
+    if (fatSector > CFB_MAX_REGULAR_SECTOR) {
+      return undefined;
+    }
+    const fat = bytesAt(sectorOffset(fatSector), sectorBytes);
+    if (fat === undefined) {
+      return { offset: sectorOffset(fatSector), length: sectorBytes };
+    }
+    sector = new DataView(fat.buffer, fat.byteOffset, fat.byteLength).getUint32((sector % fatEntriesPerSector) * 4, true);
+  }
+  return undefined;
+}
+
+/** True when one of the 128-byte directory entries in `sector` is a stream named exactly `EncryptedPackage`. */
+function hasEncryptedPackageEntry(sector: Uint8Array): boolean {
+  // The name length counts bytes, terminating NUL included.
+  const nameBytes = ENCRYPTED_PACKAGE_MARKER.length + 2;
+  for (let entry = 0; entry + CFB_DIRECTORY_ENTRY_BYTES <= sector.length; entry += CFB_DIRECTORY_ENTRY_BYTES) {
+    const declaredNameBytes =
+      (sector[entry + CFB_ENTRY_NAME_LENGTH_OFFSET] ?? 0) | ((sector[entry + CFB_ENTRY_NAME_LENGTH_OFFSET + 1] ?? 0) << 8);
+    if (declaredNameBytes !== nameBytes || sector[entry + CFB_ENTRY_TYPE_OFFSET] !== CFB_ENTRY_TYPE_STREAM) {
+      continue;
+    }
+    let offset = 0;
+    while (offset < ENCRYPTED_PACKAGE_MARKER.length && sector[entry + offset] === ENCRYPTED_PACKAGE_MARKER[offset]) {
+      offset++;
+    }
+    if (offset === ENCRYPTED_PACKAGE_MARKER.length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The slice of `head` a directory walk asks for, or `undefined` when it reaches past what was sniffed. */
+function headRange(head: Uint8Array): (offset: number, length: number) => Uint8Array | undefined {
+  return (offset, length) => (offset + length <= head.length ? head.subarray(offset, offset + length) : undefined);
 }
 
 function startsWithBytes(bytes: Uint8Array, prefix: readonly number[]): boolean {
@@ -256,8 +363,9 @@ function sniffUtf16(head: Uint8Array, littleEndian: boolean): SniffResult {
 
 /**
  * Classify the first bytes of an input: `PK\x03\x04` -> `'zip'` (the caller looks at the content types to decide
- * xlsx/xlsb/ods), `PK\x05\x06` -> `'empty'`, CFB magic -> `'cfb-encrypted'` when the first 64 KiB contain the
- * UTF-16LE directory name `EncryptedPackage`, else `'cfb-legacy'`; `<?xml`/`<html`/`<table` -> `'xml'`/`'html'`;
+ * xlsx/xlsb/ods), `PK\x05\x06` -> `'empty'`, CFB magic -> `'cfb-encrypted'` when the compound file's directory has
+ * a stream named `EncryptedPackage` (or, when the directory is not within these bytes, when they contain that name
+ * in UTF-16LE), else `'cfb-legacy'`; `<?xml`/`<html`/`<table` -> `'xml'`/`'html'`;
  * zero length -> `'empty'`; mostly-printable text -> `'text'` (UTF-8, UTF-16 with a BOM, or a legacy single- or
  * multi-byte encoding such as Windows-1252 or Shift-JIS); anything else -> `'unknown'`.
  *
@@ -276,6 +384,12 @@ export function sniff(head: Uint8Array): SniffResult {
     return 'empty';
   }
   if (startsWithBytes(head, CFB_HEADER)) {
+    const inspection = inspectCfb(headRange(head));
+    if (inspection === 'cfb-encrypted' || inspection === 'cfb-legacy') {
+      return inspection;
+    }
+    // The directory runs past these bytes, or the header is damaged: the marker anywhere in them is the best guess
+    // left. `openWorkbook` reads the rest of the directory instead (ADR-007).
     return containsBytes(head, ENCRYPTED_PACKAGE_MARKER) ? 'cfb-encrypted' : 'cfb-legacy';
   }
   if (startsWithBytes(head, UTF16LE_BOM) || startsWithBytes(head, UTF16BE_BOM)) {
@@ -300,3 +414,36 @@ export function sniff(head: Uint8Array): SniffResult {
 
 /** How many leading bytes `sniff` wants (64 KiB, for the CFB directory scan). */
 export const SNIFF_BYTES: number = 65_536;
+
+/** Sectors of a compound file the directory walk may fetch beyond the sniffed prefix before settling for a guess. */
+const MAX_CFB_SECTOR_READS = 64;
+
+/**
+ * `sniff(head)` for a source that can be read further: the same answer for everything but a compound file, where
+ * encrypted or legacy is decided by the file's directory rather than by the first 64 KiB, since the directory of a
+ * large file starts wherever its writer put it (EC-CFB-DIRECTORY-WALK). Each range the walk misses is read from the
+ * source and the walk repeated; a file whose directory cannot be followed gets what the prefix alone says.
+ */
+export async function sniffSource(source: RandomAccessSource, head: Uint8Array): Promise<SniffResult> {
+  if (!startsWithBytes(head, CFB_HEADER)) {
+    return sniff(head);
+  }
+  const withinHead = headRange(head);
+  const fetched = new Map<number, Uint8Array>();
+  const bytesAt = (offset: number, length: number): Uint8Array | undefined => withinHead(offset, length) ?? fetched.get(offset);
+  for (let reads = 0; reads <= MAX_CFB_SECTOR_READS; reads++) {
+    const inspection = inspectCfb(bytesAt);
+    if (inspection === 'cfb-encrypted' || inspection === 'cfb-legacy') {
+      return inspection;
+    }
+    if (inspection === undefined || reads === MAX_CFB_SECTOR_READS || inspection.offset + inspection.length > source.size) {
+      break;
+    }
+    const bytes = await source.read(inspection.offset, inspection.length);
+    if (bytes.byteLength < inspection.length) {
+      break;
+    }
+    fetched.set(inspection.offset, bytes);
+  }
+  return containsBytes(head, ENCRYPTED_PACKAGE_MARKER) ? 'cfb-encrypted' : 'cfb-legacy';
+}

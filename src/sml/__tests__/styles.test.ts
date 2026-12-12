@@ -308,6 +308,26 @@ describe('StyleRegistry validation (EC-STYLE-FIELD-RANGE)', () => {
     expect(() => registry.register({ font: { bold: true } })).toThrowError(expect.objectContaining({ code: 'WRITER_STATE' }));
     expect(registry.register({ numFmt: '0.0"1"' }), 'an existing style still resolves').toBe(1);
   });
+
+  it('registers nothing for a style refused at the limit, however often it is tried', () => {
+    const registry = new StyleRegistry();
+    for (let index = 1; registry.count < MAX_CELL_STYLES; index++) {
+      registry.register({ alignment: { wrapText: index % 2 === 0 }, numFmt: `0"${index}"` });
+    }
+    const full = registry.toXml();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const style = {
+        numFmt: `0.0"new ${attempt}"`,
+        font: { size: 30 + attempt },
+        fill: { color: `#0000F${attempt}` },
+        border: 'thick',
+      } as const;
+      expect(() => registry.register(style)).toThrowError(expect.objectContaining({ code: 'WRITER_STATE' }));
+    }
+    // A date style derived for a style that has none needs a new xf as well, and is refused the same way.
+    expect(() => registry.dateStyleFor(0)).toThrowError(expect.objectContaining({ code: 'WRITER_STATE' }));
+    expect(registry.toXml()).toBe(full);
+  });
 });
 
 describe('StyleRegistry date styles (EC-DATE-STYLE-MERGE)', () => {

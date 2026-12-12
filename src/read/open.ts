@@ -4,6 +4,7 @@
  * eagerly beyond the workbook, its relationships and the styles part (which is streamed).
  */
 import { classifyError, isXlsxError, XlsxError } from '../errors';
+import { throwIfAborted } from '../internal/abort';
 import { isStringLengthError } from '../internal/string-length';
 import { columnLetters, formatRef, MAX_COLUMNS, parseRange } from '../sml/cell-ref';
 import {
@@ -40,7 +41,7 @@ import type {
 } from '../types';
 import { guardSource, sourceFrom, type SourceInput } from '../zip/source';
 import { DEFAULT_MAX_PART_BYTES, ZipReader } from '../zip/zip-reader';
-import { SNIFF_BYTES, sniff } from './sniff';
+import { SNIFF_BYTES, sniffSource } from './sniff';
 
 const DEFAULT_MAX_INFLATED_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_MAX_SHARED_STRING_CHARS = 256 * 1024 * 1024;
@@ -127,12 +128,6 @@ function resolveLimits(limits: ReadLimits | undefined): ResolvedLimits {
 
 function notXlsx(format: string, message: string): XlsxError {
   return new XlsxError('NOT_XLSX', message, { format });
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted === true) {
-    throw new XlsxError('ABORTED', 'Reading this spreadsheet was cancelled.');
-  }
 }
 
 /** Everything that is not a zip is a dead end; each message names the fix rather than the format we wanted. */
@@ -916,7 +911,7 @@ async function openPackage(input: SourceInput, options: OpenOptions): Promise<Wo
     throwIfAborted(options.signal);
     const headLength = Math.min(source.size, SNIFF_BYTES);
     const head = headLength > 0 ? await source.read(0, headLength) : new Uint8Array(0);
-    const format = sniff(head);
+    const format = await sniffSource(source, head);
     if (format !== 'zip') {
       rejectSniffedFormat(format);
     }
@@ -959,7 +954,7 @@ async function readPackage(zip: ZipReader, options: OpenOptions, limits: Resolve
   const sharedStringsPart = relationshipTarget(workbookRels, 'sharedStrings') ?? `${workbookDirectory}sharedStrings.xml`;
   const styles = await readStyles(zip, workbookRels, workbookDirectory, limits, options.signal);
   const context: WorksheetReadContext = {
-    sharedStrings: sharedStringLoader(zip, sharedStringsPart, limits),
+    sharedStrings: sharedStringLoader(zip, sharedStringsPart, limits, options.signal),
     hasSharedStrings: zip.has(sharedStringsPart),
     isDateByXf: styles.isDateByXf,
     cellFormatsIgnored: styles.formatsIgnored,
@@ -1035,7 +1030,12 @@ async function readStyles(
 }
 
 /** The shared-string table is parsed on the first `t="s"` cell of the first sheet that has one, then reused. */
-function sharedStringLoader(zip: ZipReader, partName: string, limits: ResolvedLimits): () => Promise<readonly string[]> {
+function sharedStringLoader(
+  zip: ZipReader,
+  partName: string,
+  limits: ResolvedLimits,
+  signal: AbortSignal | undefined,
+): () => Promise<readonly string[]> {
   let pending: Promise<readonly string[]> | undefined;
   return () => {
     pending ??= zip.has(partName)
@@ -1044,6 +1044,7 @@ function sharedStringLoader(zip: ZipReader, partName: string, limits: ResolvedLi
             maxChars: limits.maxSharedStringChars,
             maxDepth: limits.maxXmlDepth,
             maxTextLength: limits.maxTextLength,
+            signal,
           }),
         )
       : Promise.resolve([]);

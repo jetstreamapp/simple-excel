@@ -257,3 +257,49 @@ describe('every corpus styles part parses', () => {
     await zip.close();
   });
 });
+
+describe("EC-FOREIGN-NAMESPACE-ELEMENTS: only the style sheet's own tables are read", () => {
+  it('ignores numFmts and cellXfs inside an extLst payload', async () => {
+    const extension =
+      '<extLst><ext uri="{x}" xmlns:e="urn:evil"><e:numFmts><e:numFmt numFmtId="0" formatCode="yyyy-mm-dd"/></e:numFmts>' +
+      '<numFmts><numFmt numFmtId="0" formatCode="yyyy-mm-dd"/></numFmts><cellXfs><xf numFmtId="14"/></cellXfs></ext></extLst>';
+    const parsed = await parse(styleSheet(`${cellXfs(0, 14)}${extension}`));
+    expect([...parsed.isDateByXf]).toEqual([XF_NOT_DATE, XF_DATE]);
+  });
+
+  it("ignores an ignorable namespace's tables and entries under the root", async () => {
+    const xml =
+      `<styleSheet xmlns="${SPREADSHEET_NS}" xmlns:e="urn:evil">` +
+      '<e:numFmts><e:numFmt numFmtId="0" formatCode="yyyy-mm-dd"/><numFmt numFmtId="2" formatCode="yyyy"/></e:numFmts>' +
+      '<numFmts><e:numFmt numFmtId="1" formatCode="yyyy-mm-dd"/><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></numFmts>' +
+      `${cellXfs(0, 1, 2, 164)}<e:cellXfs><e:xf numFmtId="14"/></e:cellXfs></styleSheet>`;
+    const parsed = await parse(xml);
+    expect([...parsed.isDateByXf]).toEqual([XF_NOT_DATE, XF_NOT_DATE, XF_NOT_DATE, XF_DATE]);
+  });
+
+  it('reads a style sheet whose own elements all carry a prefix', async () => {
+    const xml =
+      `<x:styleSheet xmlns:x="${SPREADSHEET_NS}"><x:numFmts><x:numFmt numFmtId="164" formatCode="hh:mm"/></x:numFmts>` +
+      '<x:cellXfs><x:xf numFmtId="0"/><x:xf numFmtId="164"/></x:cellXfs></x:styleSheet>';
+    expect([...(await parse(xml)).isDateByXf]).toEqual([XF_NOT_DATE, XF_DATE]);
+  });
+});
+
+describe('EC-FOREIGN-NAMESPACE-ELEMENTS: namespaces, not prefixes, decide', () => {
+  it('ignores unprefixed tables and entries that redeclare the default namespace', async () => {
+    const xml =
+      `<styleSheet xmlns="${SPREADSHEET_NS}">` +
+      '<numFmts xmlns="urn:evil"><numFmt numFmtId="0" formatCode="yyyy-mm-dd"/></numFmts>' +
+      '<numFmts><numFmt xmlns="urn:evil" numFmtId="1" formatCode="yyyy-mm-dd"/></numFmts>' +
+      `${cellXfs(0, 1)}<cellXfs xmlns="urn:evil"><xf numFmtId="14"/></cellXfs></styleSheet>`;
+    expect([...(await parse(xml)).isDateByXf]).toEqual([XF_NOT_DATE, XF_NOT_DATE]);
+  });
+
+  it('reads tables in the root namespace whatever prefix spells it', async () => {
+    const xml =
+      `<x:styleSheet xmlns:x="${SPREADSHEET_NS}" xmlns="${SPREADSHEET_NS}">` +
+      '<numFmts><x:numFmt numFmtId="164" formatCode="hh:mm"/></numFmts>' +
+      '<x:cellXfs><xf numFmtId="0"/><x:xf numFmtId="164"/></x:cellXfs></x:styleSheet>';
+    expect([...(await parse(xml)).isDateByXf]).toEqual([XF_NOT_DATE, XF_DATE]);
+  });
+});

@@ -263,8 +263,16 @@ export const SHEET_TO_JSON_OPTIONS: XLSX.Sheet2JSONOpts = {
   rawNumbers: true,
 };
 
-/** A key JavaScript lists before every other key of an object, whatever order it was added in (an array index). */
-const INDEX_KEY = /^(?:0|[1-9]\d{0,8})$/;
+const CANONICAL_INTEGER = /^(?:0|[1-9]\d{0,9})$/;
+const MAX_ARRAY_INDEX = 4294967294;
+
+/**
+ * A key JavaScript lists before every other key of an object, whatever order it was added in: an array index, the
+ * canonical decimal form of an integer from 0 to 2^32 - 2 ('4294967295' and '01' are ordinary keys).
+ */
+function isArrayIndexKey(key: string): boolean {
+  return CANONICAL_INTEGER.test(key) && Number(key) <= MAX_ARRAY_INDEX;
+}
 
 /**
  * The sheet column (0-based) of each of sheet_to_json's keys over `range`. `Object.keys` lists array-index keys ('8',
@@ -273,7 +281,7 @@ const INDEX_KEY = /^(?:0|[1-9]\d{0,8})$/;
  * repeat) and used only when they come out as exactly `keys`; a key with no proven column maps to nothing.
  */
 export function sheetjsKeyColumns(worksheet: XLSX.WorkSheet, range: XLSX.Range, keys: readonly string[]): Map<string, number> {
-  if (!keys.some(key => INDEX_KEY.test(key))) {
+  if (!keys.some(isArrayIndexKey)) {
     return new Map(keys.map((key, position) => [key, range.s.c + position]));
   }
   const columns = new Map<string, number>();
@@ -298,6 +306,23 @@ export function sheetjsKeyColumns(worksheet: XLSX.WorkSheet, range: XLSX.Range, 
   return same ? columns : new Map();
 }
 
+const NON_ELEMENT_MARKUP = /<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)|<\?[\s\S]*?(?:\?>|$)/g;
+const CDATA_ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
+
+/**
+ * `xml` with the markup that can hold tag-shaped text but no element taken out, so the patterns below only ever match
+ * real tags: comments and processing instructions are dropped, and a CDATA section becomes the same text with `&`, `<`
+ * and `>` escaped (it is character data, a `<v>`'s included). One left unterminated runs to the end of the text.
+ */
+export function withoutNonElementMarkup(xml: string): string {
+  if (!xml.includes('<!') && !xml.includes('<?')) {
+    return xml;
+  }
+  return xml.replace(NON_ELEMENT_MARKUP, (_match, cdata?: string) =>
+    cdata === undefined ? '' : cdata.replace(/[&<>]/g, character => CDATA_ESCAPES[character] as string),
+  );
+}
+
 const CELL_START_TAG = /<((?:[\w.-]+:)?)c\s([^>]*)>/g;
 const ATTRIBUTE = /([\w.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
@@ -314,7 +339,8 @@ function attributes(text: string): Map<string, string> {
  * `<c t="str"/>` or the same with an immediate end tag. A cell with any child (`<is/>`, `<v/>`, `<f>`) or with no `r`
  * attribute is left out, so the set never covers a cell whose shape is not proven.
  */
-export function textCellsWithoutValue(xml: string): Set<string> {
+export function textCellsWithoutValue(rawXml: string): Set<string> {
+  const xml = withoutNonElementMarkup(rawXml);
   const refs = new Set<string>();
   for (const match of xml.matchAll(CELL_START_TAG)) {
     const prefix = match[1] as string;
@@ -343,7 +369,8 @@ export function textCellsWithoutValue(xml: string): Set<string> {
  * The `<v>` text of every `t="str"` cell with an `r` attribute in a worksheet part, by A1 ref: XML entities decoded,
  * `_xHHHH_` escapes left as written.
  */
-export function strCellTexts(xml: string): Map<string, string> {
+export function strCellTexts(rawXml: string): Map<string, string> {
+  const xml = withoutNonElementMarkup(rawXml);
   const texts = new Map<string, string>();
   const valuePatterns = new Map<string, RegExp>();
   for (const match of xml.matchAll(CELL_START_TAG)) {
@@ -375,7 +402,8 @@ export function strCellTexts(xml: string): Map<string, string> {
 }
 
 /** True when a worksheet part declares a `<dimension>` (it precedes `<sheetData>`). */
-export function hasDimensionElement(xml: string): boolean {
+export function hasDimensionElement(rawXml: string): boolean {
+  const xml = withoutNonElementMarkup(rawXml);
   const sheetData = /<(?:[\w.-]+:)?sheetData\b/.exec(xml);
   const head = sheetData === null ? xml : xml.slice(0, sheetData.index);
   return /<(?:[\w.-]+:)?dimension\b/.test(head);
@@ -403,13 +431,14 @@ function decodeEntities(text: string): string {
   });
 }
 
-/** A relationship target resolved against the part that owns it, as a zip path without a leading slash. */
-function resolveTarget(target: string, ownerPath: string): string {
-  const decoded = decodeEntities(target);
-  if (decoded.startsWith('/')) {
-    return decoded.slice(1);
-  }
-  const parts = ownerPath.split('/').slice(0, -1);
+/**
+ * A relationship target resolved against the part that owns it, as a zip path without a leading slash, by the rules of
+ * `resolveRelationshipTarget` in `src/sml/package-parts.ts`: backslashes are slashes (EC-BACKSLASH-REL-TARGETS), a
+ * leading slash is the package root (EC-ABSOLUTE-REL-TARGETS), and empty, `.` and `..` segments collapse.
+ */
+export function resolveTarget(target: string, ownerPath: string): string {
+  const decoded = decodeEntities(target).replaceAll('\\', '/');
+  const parts = decoded.startsWith('/') ? [] : ownerPath.split('/').slice(0, -1);
   for (const segment of decoded.split('/')) {
     if (segment === '..') {
       parts.pop();
@@ -418,6 +447,31 @@ function resolveTarget(target: string, ownerPath: string): string {
     }
   }
   return parts.join('/');
+}
+
+/** A zip entry name as a part name (`normalizeEntryName` in `src/zip/zip-reader.ts`): slashes, none leading. */
+function normalizeEntryName(name: string): string {
+  return name.replaceAll('\\', '/').replace(/^\/+/, '');
+}
+
+/** Only A-Z fold (ECMA-376 Part 2, 6.2.2.3); `toLowerCase` would equate names the standard keeps apart. */
+function asciiLowerCase(name: string): string {
+  return name.replace(/[A-Z]/g, letter => letter.toLowerCase());
+}
+
+/**
+ * The index of the entry `path` names among zip entry `names`: the exact normalized name first, then the first entry
+ * with the same name in another ASCII case, the order our zip reader looks a part up in. -1 when there is none.
+ */
+export function findPartIndex(names: readonly string[], path: string): number {
+  const wanted = normalizeEntryName(path);
+  const normalized = names.map(normalizeEntryName);
+  const exact = normalized.indexOf(wanted);
+  if (exact >= 0) {
+    return exact;
+  }
+  const folded = asciiLowerCase(wanted);
+  return normalized.findIndex(name => asciiLowerCase(name) === folded);
 }
 
 /**
@@ -445,13 +499,9 @@ export class RawSheets {
     if (this.container === null) {
       return undefined;
     }
-    const wanted = path.toLowerCase();
-    const index = this.container.FullPaths.findIndex(
-      full =>
-        full
-          .replace(/^Root Entry\//i, '')
-          .replace(/^\//, '')
-          .toLowerCase() === wanted,
+    const index = findPartIndex(
+      this.container.FullPaths.map(full => full.replace(/^Root Entry\//i, '')),
+      path,
     );
     const content = index < 0 ? undefined : this.container.FileIndex[index]?.content;
     if (!content) {
@@ -464,7 +514,7 @@ export class RawSheets {
     const slash = ownerPath.lastIndexOf('/');
     const relsPath = `${ownerPath.slice(0, slash + 1)}_rels/${ownerPath.slice(slash + 1)}.rels`;
     const found = new Map<string, { type: string; target: string }>();
-    for (const match of (this.part(relsPath) ?? '').matchAll(RELATIONSHIP)) {
+    for (const match of withoutNonElementMarkup(this.part(relsPath) ?? '').matchAll(RELATIONSHIP)) {
       const parsed = attributes(match[1] as string);
       const id = parsed.get('Id');
       const target = parsed.get('Target');
@@ -480,7 +530,7 @@ export class RawSheets {
       const root = [...this.relationships('').values()].find(relationship => relationship.type.endsWith('/officeDocument'));
       const workbookPath = root?.target ?? 'xl/workbook.xml';
       const relationships = this.relationships(workbookPath);
-      this.paths = [...(this.part(workbookPath) ?? '').matchAll(WORKBOOK_SHEET)].map(match => {
+      this.paths = [...withoutNonElementMarkup(this.part(workbookPath) ?? '').matchAll(WORKBOOK_SHEET)].map(match => {
         const idAttribute = [...attributes(match[1] as string)].find(([name]) => /^[\w.-]+:id$/.test(name));
         return idAttribute === undefined ? undefined : relationships.get(idAttribute[1])?.target;
       });

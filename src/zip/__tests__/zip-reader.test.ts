@@ -673,14 +673,46 @@ describe('ZipReader: part names in another case', () => {
     expect(reader.has('xl/ünï.xml')).toBe(false);
   });
 
-  it('EC-PART-NAME-CASE: names that differ only in case are not duplicates; the exact name wins, then the first', async () => {
-    const reader = await openBuilt([
+  it('EC-ZIP-DUPLICATE-ENTRIES: names that differ only in ASCII case are one part twice, and refused', async () => {
+    const opening = openBuilt([
       { name: 'xl/Sheet.xml', data: 'first' },
       { name: 'xl/sheet.xml', data: 'second' },
     ]);
-    expect(await reader.readText('xl/Sheet.xml')).toBe('first');
-    expect(await reader.readText('xl/sheet.xml')).toBe('second');
-    expect(await reader.readText('XL/SHEET.XML')).toBe('first');
+    await expect(opening).rejects.toMatchObject({ code: 'ZIP_DUPLICATE_ENTRY', detail: { part: 'xl/sheet.xml' } });
+    // Only A-Z fold, so these are two parts.
+    const reader = await openBuilt([
+      { name: 'xl/Ü.xml', data: 'upper' },
+      { name: 'xl/ü.xml', data: 'lower' },
+    ]);
+    expect(await reader.readText('xl/ü.xml')).toBe('lower');
+  });
+
+  it('EC-ZIP-DIRECTORY-PADDING: a central directory far larger than its entries can need is refused before it is read', async () => {
+    const archive = buildZip([{ name: 'a.xml', data: '<a/>' }]);
+    const view = new DataView(archive.buffer, archive.byteOffset, archive.byteLength);
+    const eocd = archive.byteLength - 22;
+    const centralSize = view.getUint32(eocd + 12, true);
+    const centralOffset = view.getUint32(eocd + 16, true);
+    // One entry, then a megabyte of padding the end record counts as directory.
+    const padding = 1024 * 1024;
+    const padded = new Uint8Array(archive.byteLength + padding);
+    padded.set(archive.subarray(0, centralOffset + centralSize), 0);
+    padded.set(archive.subarray(eocd), eocd + padding);
+    new DataView(padded.buffer).setUint32(eocd + padding + 12, centralSize + padding, true);
+    let largestRead = 0;
+    const inner = sourceFrom(padded);
+    const source: RandomAccessSource = {
+      size: inner.size,
+      read(offset: number, length: number) {
+        largestRead = Math.max(largestRead, length);
+        return inner.read(offset, length);
+      },
+    };
+    await expect(ZipReader.open(source, DEFAULT_LIMITS)).rejects.toMatchObject({
+      code: 'LIMIT_EXCEEDED',
+      detail: { entryCount: 1, directorySize: centralSize + padding },
+    });
+    expect(largestRead).toBeLessThan(padding);
   });
 });
 

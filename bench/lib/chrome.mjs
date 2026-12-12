@@ -27,6 +27,9 @@ const WEB_DIR = join(BENCH_DIR, 'web');
 const BUNDLE_DIR = resolve(BENCH_DIR, '../.generated/bench/web');
 const BUNDLE_PATH = join(BUNDLE_DIR, 'worker.bundle.js');
 
+/** `setTimeout` clamps a longer delay to 1 ms, which would turn a huge --timeout into an immediate one. */
+const MAX_TIMEOUT_SECONDS = 2_147_483;
+
 const HELP = `
 xlsx engine browser (Chromium) write benchmark
 
@@ -108,6 +111,20 @@ function parseArgs(argv) {
         throw new Error(`Unknown option ${arg} (see --help)`);
     }
   }
+  for (const name of ['engines', 'datasets', 'sizes']) {
+    if (options[name].length === 0) {
+      throw new Error(`--${name} must list at least one value`);
+    }
+  }
+  if (!Number.isSafeInteger(options.runs) || options.runs < 1) {
+    throw new Error('--runs must be a positive integer');
+  }
+  if (!Number.isFinite(options.sampleMs) || options.sampleMs <= 0) {
+    throw new Error('--sample-ms must be a positive number');
+  }
+  if (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0 || options.timeoutSeconds > MAX_TIMEOUT_SECONDS) {
+    throw new Error(`--timeout must be a positive number of seconds (at most ${MAX_TIMEOUT_SECONDS})`);
+  }
   return options;
 }
 
@@ -173,11 +190,13 @@ function rendererRss(browserPid) {
   }
 }
 
+const SAMPLER_STOP_WAIT_MS = 5000;
+
 function startProcessSampler({ cdpSession, browserPid, sampleMs }) {
   let peakHeap = 0;
   let peakRss = 0;
-  const state = { stopped: false };
-  (async () => {
+  const state = { stopped: false, wake: null };
+  const task = (async () => {
     while (!state.stopped) {
       const startedAt = Date.now();
       try {
@@ -190,14 +209,32 @@ function startProcessSampler({ cdpSession, browserPid, sampleMs }) {
       const rss = Math.max(0, ...Object.values(rendererRss(browserPid)));
       peakRss = Math.max(peakRss, rss);
       const elapsed = Date.now() - startedAt;
-      if (elapsed < sampleMs) {
-        await new Promise(resolvePromise => setTimeout(resolvePromise, sampleMs - elapsed));
+      if (elapsed < sampleMs && !state.stopped) {
+        await new Promise(resolvePromise => {
+          const timer = setTimeout(resolvePromise, sampleMs - elapsed);
+          state.wake = () => {
+            clearTimeout(timer);
+            resolvePromise();
+          };
+        });
+        state.wake = null;
       }
     }
   })();
   return {
-    stop() {
+    /**
+     * Waits for the iteration in flight before reading the peaks, so its sample is not lost. The wait is
+     * bounded: a renderer that never answers `Performance.getMetrics` must not hang the whole benchmark.
+     */
+    async stop() {
       state.stopped = true;
+      state.wake?.();
+      let giveUpTimer;
+      const giveUp = new Promise(resolvePromise => {
+        giveUpTimer = setTimeout(resolvePromise, SAMPLER_STOP_WAIT_MS);
+      });
+      await Promise.race([task, giveUp]);
+      clearTimeout(giveUpTimer);
       return { peakPageHeapBytes: peakHeap, peakRendererRssBytes: peakRss };
     },
   };
@@ -223,6 +260,7 @@ async function runCell(browser, browserPid, url, cell, options) {
   const sampler = startProcessSampler({ cdpSession, browserPid, sampleMs: options.sampleMs });
   const startedAt = Date.now();
   let outcome;
+  let timeoutTimer;
   try {
     outcome = await Promise.race([
       page.evaluate(args => window.bench.run(args), {
@@ -232,7 +270,9 @@ async function runCell(browser, browserPid, url, cell, options) {
         seed: DEFAULT_SEED,
         sampleMs: options.sampleMs,
       }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), options.timeoutSeconds * 1000)),
+      new Promise((_, reject) => {
+        timeoutTimer = setTimeout(() => reject(new Error('timeout')), options.timeoutSeconds * 1000);
+      }),
     ]);
   } catch (error) {
     outcome = {
@@ -243,8 +283,10 @@ async function runCell(browser, browserPid, url, cell, options) {
           ? { name: 'Timeout', message: `exceeded ${options.timeoutSeconds}s` }
           : { name: error.name, message: error.message },
     };
+  } finally {
+    clearTimeout(timeoutTimer);
   }
-  const process = sampler.stop();
+  const process = await sampler.stop();
   await context.close().catch(() => {});
   return {
     ...cell,

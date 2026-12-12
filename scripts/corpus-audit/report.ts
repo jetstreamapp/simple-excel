@@ -14,12 +14,54 @@ const { values: options, positionals } = parseArgs({
 });
 const path = positionals[0] ?? 'tmp/corpus-audit/results.jsonl';
 
+/**
+ * The records of a results file. `run.ts` appends, so a run killed mid-write leaves a last line with no newline: that
+ * line alone is skipped when it does not parse. A line that does not parse anywhere else is corruption and throws.
+ */
 function load(file: string): Record<string, any>[] {
-  return readFileSync(file, 'utf8')
-    .split('\n')
-    .filter(line => line.trim())
-    .map(line => JSON.parse(line) as Record<string, any>);
+  const lines = readFileSync(file, 'utf8').split('\n');
+  const records: Record<string, any>[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) {
+      continue;
+    }
+    try {
+      records.push(JSON.parse(line) as Record<string, any>);
+    } catch (error) {
+      if (index !== lines.length - 1) {
+        throw new Error(`${file} line ${index + 1} is not a JSON record: ${(error as Error).message}`, { cause: error });
+      }
+      console.error(`skipped an incomplete last record in ${safe(file)}`);
+    }
+  }
+  return records;
 }
+
+/** C0 (with DEL), C1, and the two Unicode line separators. */
+function isControl(code: number): boolean {
+  return code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
+}
+
+/**
+ * Text from the corpus (a file name, an error message, a sheet's header) made safe to print: every C0 and C1 control
+ * (ESC, BEL, CR, LF, ...) and the two Unicode line separators shown as `\xHH` or `\uHHHH`, so a hostile name cannot
+ * move the cursor, recolour the terminal or start a line that reads like part of the report.
+ */
+function safe(value: unknown): string {
+  const text = String(value);
+  let escaped = '';
+  let copied = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (isControl(code)) {
+      const hex = code.toString(16);
+      escaped += text.slice(copied, i) + (code <= 0xff ? `\\x${hex.padStart(2, '0')}` : `\\u${hex.padStart(4, '0')}`);
+      copied = i + 1;
+    }
+  }
+  return copied === 0 ? text : escaped + text.slice(copied);
+}
+
 const entries = load(path);
 
 function bump(map: Map<string, { count: number; examples: string[] }>, key: string, file: string): void {
@@ -41,6 +83,7 @@ const known = new Map<string, number>();
 const knownObjects = new Map<string, number>();
 const sheetjsFailures = new Map<string, { count: number; examples: string[] }>();
 const sheetjsDropped = new Map<string, { count: number; examples: string[] }>();
+const skipped = new Map<string, { count: number; examples: string[] }>();
 let totalCells = 0;
 let totalMs = 0;
 
@@ -64,6 +107,13 @@ for (const entry of entries) {
       `${entry.sheetjs.dropped.reason ?? 'unexplained'}: ${String(entry.sheetjs.dropped.error).slice(0, 90)}`,
       entry.file,
     );
+  }
+  // A phase the worker did not run: the reason up to its first colon is the class, the rest is that file's numbers.
+  for (const phase of ['dump', 'parity', 'objects']) {
+    const reason = entry[`${phase}Skipped`];
+    if (typeof reason === 'string') {
+      bump(skipped, `${phase}: ${reason.includes(':') ? reason.slice(0, reason.indexOf(':')) : 'cell limit'}`, entry.file);
+    }
   }
   for (const category of Object.keys(entry.parity?.byCategory ?? {})) {
     bump(parityCategories, category, entry.file);
@@ -97,14 +147,14 @@ function table(title: string, map: Map<string, { count: number; examples: string
   if (map.size === 0) {
     return;
   }
-  console.log(`\n## ${title}`);
+  console.log(`\n## ${safe(title)}`);
   for (const [key, { count, examples }] of [...map].sort((a, b) => b[1].count - a[1].count)) {
-    console.log(`  ${String(count).padStart(6)}  ${key}  e.g. ${examples.slice(0, 3).join(', ')}`);
+    console.log(`  ${String(count).padStart(6)}  ${safe(key)}  e.g. ${examples.slice(0, 3).map(safe).join(', ')}`);
   }
 }
 
 const read = entries.filter(entry => entry.ours?.ok);
-console.log(`# Corpus audit: ${entries.length} files (${path})`);
+console.log(`# Corpus audit: ${entries.length} files (${safe(path)})`);
 console.log(
   `read ${read.length}, ${totalCells.toLocaleString()} cells in ${(totalMs / 1000).toFixed(1)}s of reader time (${Math.round(totalCells / (totalMs / 1000)).toLocaleString()} cells/s incl. open)`,
 );
@@ -122,18 +172,21 @@ if (byFolder.size > 1) {
   console.log('\n## Status by folder (writer)');
   for (const [folder, counts] of [...byFolder].sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0]))) {
     const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
-    const parts = [...counts].sort((a, b) => b[1] - a[1]).map(([state, count]) => `${state} ${count}`);
-    console.log(`  ${String(total).padStart(5)}  ${folder.padEnd(36)} ${parts.join(', ')}`);
+    const parts = [...counts].sort((a, b) => b[1] - a[1]).map(([state, count]) => `${safe(state)} ${count}`);
+    console.log(`  ${String(total).padStart(5)}  ${safe(folder).padEnd(36)} ${parts.join(', ')}`);
   }
 }
 
 table('Rejected (classified XlsxError)', rejections);
 table('Unclassified errors, timeouts, crashes', unclassified);
+table('Phases skipped (files)', skipped);
 table('SheetJS failures', sheetjsFailures);
 table('Sheets SheetJS dropped without an error (files; cause from a WTF re-read)', sheetjsDropped);
 table('Parity vs SheetJS: unexplained categories (files)', parityCategories);
-console.log(`\n## Known SheetJS divergences (cells)\n  ${JSON.stringify(Object.fromEntries(known))}`);
-console.log(`\n## Known SheetJS divergences (objects: cells, records or files)\n  ${JSON.stringify(Object.fromEntries(knownObjects))}`);
+console.log(`\n## Known SheetJS divergences (cells)\n  ${safe(JSON.stringify(Object.fromEntries(known)))}`);
+console.log(
+  `\n## Known SheetJS divergences (objects: cells, records or files)\n  ${safe(JSON.stringify(Object.fromEntries(knownObjects)))}`,
+);
 table('Objects (toObjects vs sheet_to_json) failures (files)', objectProblems);
 table('Round trip categories (files)', roundtripCategories);
 
@@ -144,7 +197,9 @@ console.log('\n## Slowest reads (stream pass; best of 3 where the first was over
 for (const entry of [...read].sort((a, b) => streamMs(b) - streamMs(a)).slice(0, 10)) {
   const firstPass = entry.ours.bestMs === undefined ? '' : ` (first pass ${entry.ours.ms} ms)`;
   console.log(
-    `  ${String(streamMs(entry)).padStart(7)} ms${firstPass}  ${(entry.bytes / 1048576).toFixed(1)} MB  ${entry.ours.cells.toLocaleString()} cells  sheetjs ${entry.sheetjs?.ms ?? '-'} ms  ${basename(entry.file)}`,
+    safe(
+      `  ${String(streamMs(entry)).padStart(7)} ms${firstPass}  ${(entry.bytes / 1048576).toFixed(1)} MB  ${entry.ours.cells.toLocaleString()} cells  sheetjs ${entry.sheetjs?.ms ?? '-'} ms  ${basename(entry.file)}`,
+    ),
   );
 }
 console.log('\n## Highest peak RSS growth during the stream pass');
@@ -152,7 +207,9 @@ for (const entry of [...read]
   .sort((a, b) => b.ours.peakRssMb - b.ours.baselineRssMb - (a.ours.peakRssMb - a.ours.baselineRssMb))
   .slice(0, 10)) {
   console.log(
-    `  +${entry.ours.peakRssMb - entry.ours.baselineRssMb} MB (peak ${entry.ours.peakRssMb})  ${(entry.bytes / 1048576).toFixed(1)} MB file  ${entry.ours.cells.toLocaleString()} cells  sheetjs peak ${entry.sheetjs?.peakRssMb ?? '-'} MB  ${basename(entry.file)}`,
+    safe(
+      `  +${entry.ours.peakRssMb - entry.ours.baselineRssMb} MB (peak ${entry.ours.peakRssMb})  ${(entry.bytes / 1048576).toFixed(1)} MB file  ${entry.ours.cells.toLocaleString()} cells  sheetjs peak ${entry.sheetjs?.peakRssMb ?? '-'} MB  ${basename(entry.file)}`,
+    ),
   );
 }
 
@@ -199,7 +256,7 @@ if (options.baseline) {
       });
     }
   }
-  console.log(`\n# Against baseline ${options.baseline}`);
+  console.log(`\n# Against baseline ${safe(options.baseline)}`);
   console.log(`  ${matched} of ${entries.length} files are in the baseline's ${before.size}`);
   console.log(transitions.size === 0 ? '  no status changes' : '');
   table('Status changes', transitions);
@@ -211,7 +268,7 @@ if (options.baseline) {
   const worst = rssGrowth.sort((a, b) => b.after - b.before - (a.after - a.before)).slice(0, 5);
   console.log('  largest RSS-growth increases:');
   for (const item of worst) {
-    console.log(`    +${item.before} MB -> +${item.after} MB  ${basename(item.file)}`);
+    console.log(safe(`    +${item.before} MB -> +${item.after} MB  ${basename(item.file)}`));
   }
 }
 
@@ -227,6 +284,7 @@ if (options.json) {
         unclassified: plain(unclassified),
         sheetjsFailures: plain(sheetjsFailures),
         sheetjsDropped: plain(sheetjsDropped),
+        skipped: plain(skipped),
         parityCategories: plain(parityCategories),
         known: plain(known),
         knownObjects: plain(knownObjects),

@@ -127,6 +127,18 @@ function streamClosed(stream: WriteStream): Promise<void> {
   });
 }
 
+/** The longest target name the temporary name is built from, in bytes; file systems stop at 255 for the whole name. */
+const MAX_NAMED_TEMPORARY_BYTES = 200;
+
+/**
+ * `.<name>.<random>.partial`, so a leftover says which export it belonged to. The affixes add 22 bytes, which a name
+ * near the file system's 255-byte limit has no room for: such a target gets a temporary name that leaves it out.
+ */
+function temporaryNameFor(name: string): string {
+  const random = randomBytes(6).toString('hex');
+  return Buffer.byteLength(name) > MAX_NAMED_TEMPORARY_BYTES ? `.simple-excel.${random}.partial` : `.${name}.${random}.partial`;
+}
+
 /**
  * Sink that streams to a file through `fs.createWriteStream`, honoring back-pressure. The bytes go to a hidden
  * temporary file next to the target (`.<name>.<random>.partial`), which `close()` renames over `path` once every byte
@@ -135,10 +147,12 @@ function streamClosed(stream: WriteStream): Promise<void> {
  * permission to create files in the target's directory.
  */
 export function toFile(path: string): ByteSink {
-  const temporaryPath = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString('hex')}.partial`);
+  const temporaryPath = join(dirname(path), temporaryNameFor(basename(path)));
   let opened: { readonly stream: WriteStream; readonly sink: ByteSink } | undefined;
   /** An abort that came before anything was written: there is no file to remove, only later calls to refuse. */
   let abortedEarly: XlsxError | undefined;
+  /** The temporary file could not be created; every later call fails the same way. */
+  let openFailure: XlsxError | undefined;
   let discarded: Promise<void> | undefined;
 
   /** The temporary file is created by the first write or close, so a sink that is never used leaves nothing behind. */
@@ -146,8 +160,18 @@ export function toFile(path: string): ByteSink {
     if (abortedEarly) {
       throw abortedEarly;
     }
+    if (openFailure) {
+      throw openFailure;
+    }
     if (opened === undefined) {
-      const stream = createWriteStream(temporaryPath, { flags: 'wx' });
+      let stream: WriteStream;
+      try {
+        // Throws at once for a path Node refuses outright (one holding a NUL); other failures arrive as 'error'.
+        stream = createWriteStream(temporaryPath, { flags: 'wx' });
+      } catch (error) {
+        openFailure = toIoError(error, `The file ${path} could not be written.`, { path });
+        throw openFailure;
+      }
       opened = { stream, sink: toWritable(stream) };
     }
     return opened;
@@ -168,8 +192,8 @@ export function toFile(path: string): ByteSink {
 
   return {
     async write(chunk: Uint8Array): Promise<void> {
-      const { sink } = open();
       try {
+        const { sink } = open();
         await sink.write(chunk);
       } catch (error) {
         await discard();
@@ -215,18 +239,23 @@ export interface NodeWritableLike {
   readonly writableFinished?: boolean;
 }
 
+/** A wait that can be given up: `cancel()` removes its listeners and leaves the promise pending for good. */
+type CancellableWait = Promise<void> & { cancel(): void };
+
 /**
  * Resolves when `event` fires. Rejects with the stream's error if it errors first, and with `closedEarlyError()` if
  * it closes first: a destroyed stream (a disconnected HTTP client) emits only `'close'`, and waiting for `'drain'` or
  * `'finish'` would wait forever. Every listener is removed either way.
  */
-function waitForEvent(stream: NodeWritableLike, event: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
+function waitForEvent(stream: NodeWritableLike, event: string): CancellableWait {
+  let detachListeners: (() => void) | undefined;
+  const waiting = new Promise<void>((resolve, reject) => {
     function detach(): void {
       stream.off(event, onEvent);
       stream.off('error', onError);
       stream.off('close', onClose);
     }
+    detachListeners = detach;
     function onEvent(): void {
       detach();
       resolve();
@@ -243,6 +272,7 @@ function waitForEvent(stream: NodeWritableLike, event: string): Promise<void> {
     stream.once('error', onError);
     stream.once('close', onClose);
   });
+  return Object.assign(waiting, { cancel: (): void => detachListeners?.() });
 }
 
 /**
@@ -284,7 +314,14 @@ export function toWritable(writable: NodeWritableLike): ByteSink {
   return {
     async write(chunk: Uint8Array): Promise<void> {
       assertWritable();
-      if (!writable.write(chunk)) {
+      let accepted: boolean;
+      try {
+        accepted = writable.write(chunk);
+      } catch (error) {
+        // A Writable-alike may throw where Node's own would emit 'error'; it is the same failure.
+        throw fail(error);
+      }
+      if (!accepted) {
         try {
           await waitForEvent(writable, 'drain');
         } catch (error) {
@@ -303,8 +340,14 @@ export function toWritable(writable: NodeWritableLike): ByteSink {
         throw fail(closedEarlyError());
       }
       const finished = waitForEvent(writable, 'finish');
-      if (writable.writableEnded !== true) {
-        writable.end();
+      try {
+        if (writable.writableEnded !== true) {
+          writable.end();
+        }
+      } catch (error) {
+        // Nothing will fire 'finish' now: release the listeners rather than leave them, and the promise, pending.
+        finished.cancel();
+        throw fail(error);
       }
       try {
         await finished;
@@ -320,7 +363,11 @@ export function toWritable(writable: NodeWritableLike): ByteSink {
       const error = toAbortError(reason);
       failure ??= error;
       // Destroyed with an error only when the caller gave a reason, as `stream.destroy(reason)` would be.
-      writable.destroy(reason === undefined ? undefined : error);
+      try {
+        writable.destroy(reason === undefined ? undefined : error);
+      } catch {
+        // The stream is being thrown away either way; a `destroy` that throws must not turn an abort into a rejection.
+      }
     },
   };
 }

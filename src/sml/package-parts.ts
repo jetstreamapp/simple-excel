@@ -1,6 +1,8 @@
 import { XlsxError } from '../errors';
+import { asciiLowerCase } from '../internal/ascii-case';
 import type { WorkbookProperties } from '../types';
 import { escapeAttr, escapeText } from '../xml/escape';
+import { NamespaceScope } from '../xml/namespace-scope';
 import { XmlTokenizer } from '../xml/tokenizer';
 
 const XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
@@ -314,15 +316,33 @@ export function parseRels(xml: string, basePath: string, maxEntries: number = DE
   return relationships;
 }
 
-/** True when a relationship type ends with `/relationships/<suffix>` (works for Strict and Transitional). */
+/**
+ * The namespaces the standard's relationship types live in: Transitional, Strict (EC-STRICT-NAMESPACES) and OPC's.
+ * A type that merely ends the same way in any other namespace (`urn:x/relationships/officeDocument`) is a custom
+ * relationship: Excel ignores it, so it must not choose the workbook, styles or shared-string part here either
+ * (EC-REL-TYPE-FOREIGN-NAMESPACE).
+ */
+const RELATIONSHIP_TYPE_BASES: readonly string[] = [
+  `${OFFICE_REL_NS}/`,
+  'http://purl.oclc.org/ooxml/officeDocument/relationships/',
+  // The package's own types (`metadata/core-properties`, `metadata/thumbnail`), the same in both families.
+  `${PACKAGE_RELS_NS}/`,
+];
+
+/** True when a relationship type is `<suffix>` in one of the standard's relationship namespaces. */
 export function relTypeIs(type: string, suffix: string): boolean {
-  return type.endsWith(`/relationships/${suffix}`);
+  for (const base of RELATIONSHIP_TYPE_BASES) {
+    if (type.length === base.length + suffix.length && type.startsWith(base) && type.endsWith(suffix)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface ContentTypes {
   readonly defaults: ReadonlyMap<string, string>;
   readonly overrides: ReadonlyMap<string, string>;
-  /** Content type for a part name, via override then default extension; undefined when unknown. */
+  /** Content type for a part name, via override (exact name, then without ASCII case) then default extension. */
   typeOf(partName: string): string | undefined;
 }
 
@@ -374,12 +394,27 @@ export function parseContentTypes(xml: string, maxEntries: number = DEFAULT_MAX_
   tokenizer.push(xml);
   tokenizer.end();
 
+  /** Part names compare without ASCII case (EC-PART-NAME-CASE); built on the first lookup the exact name misses. */
+  let overridesByFoldedName: Map<string, string> | undefined;
+  function foldedOverride(normalized: string): string | undefined {
+    if (overridesByFoldedName === undefined) {
+      overridesByFoldedName = new Map();
+      for (const [partName, contentType] of overrides) {
+        const folded = asciiLowerCase(partName);
+        if (!overridesByFoldedName.has(folded)) {
+          overridesByFoldedName.set(folded, contentType);
+        }
+      }
+    }
+    return overridesByFoldedName.get(asciiLowerCase(normalized));
+  }
+
   return {
     defaults,
     overrides,
     typeOf(partName: string): string | undefined {
       const normalized = normalizePartName(partName);
-      return overrides.get(normalized) ?? defaults.get(extensionOf(normalized));
+      return overrides.get(normalized) ?? foldedOverride(normalized) ?? defaults.get(extensionOf(normalized));
     },
   };
 }
@@ -412,23 +447,51 @@ function parseSheetState(state: string | undefined): WorkbookSheetEntry['state']
   }
 }
 
-/** More than `maxEntries` sheets is `LIMIT_EXCEEDED` (EC-PACKAGE-ELEMENT-FLOOD): each one needs a part of its own. */
+/** The workbook part's root element; a package whose main part has another root is not a spreadsheet. */
+const WORKBOOK_ROOT = 'workbook';
+/** `<workbookPr>` and `<sheets>` are children of the root, `<sheet>` a child of `<sheets>`. */
+const WORKBOOK_CHILD_DEPTH = 2;
+
+/**
+ * More than `maxEntries` sheets is `LIMIT_EXCEEDED` (EC-PACKAGE-ELEMENT-FLOOD): each one needs a part of its own.
+ *
+ * Only the workbook's own elements count: `<workbookPr>` and `<sheets>` directly under the root and `<sheet>` directly
+ * under `<sheets>`, each in the root's namespace. The same local names inside an `<extLst>` payload, or in another
+ * namespace that `mc:Ignorable` lets Excel skip, are not sheets (EC-FOREIGN-NAMESPACE-ELEMENTS): reading them would
+ * show an importer sheets, or a date system, that Excel never shows. A main part whose root is not `<workbook>` (a
+ * Word or PowerPoint document whose content type did not give it away) is `NOT_XLSX`.
+ */
 export function parseWorkbook(xml: string, maxEntries: number = DEFAULT_MAX_PACKAGE_ENTRIES): ParsedWorkbook {
   const sheets: WorkbookSheetEntry[] = [];
   let date1904 = false;
-  let insideSheetList = false;
+  const namespaces = new NamespaceScope();
+  let rootNamespace = '';
+  /** The child of the root the scan is inside, `''` when it is not one of the workbook's own. */
+  let collection = '';
   const tokenizer = new XmlTokenizer({
     start(name: string): void {
-      if (name === 'sheets') {
-        insideSheetList = true;
+      const namespace = namespaces.enter(tokenizer);
+      const depth = tokenizer.depth;
+      if (depth === 1) {
+        if (name !== WORKBOOK_ROOT) {
+          throw new XlsxError(
+            'NOT_XLSX',
+            `The main part of this file is a <${name}> document, not a workbook, so it is not an .xlsx workbook. Put your data in a workbook and save it as .xlsx.`,
+            { format: 'zip', root: name },
+          );
+        }
+        rootNamespace = namespace;
         return;
       }
-      if (name === 'workbookPr') {
-        date1904 = isTrueAttribute(tokenizer.attr('date1904'));
+      if (depth === WORKBOOK_CHILD_DEPTH) {
+        collection = namespace === rootNamespace ? name : '';
+        if (collection === 'workbookPr') {
+          date1904 = isTrueAttribute(tokenizer.attr('date1904'));
+        }
         return;
       }
       // `<sheet>` also appears under `customWorkbookViews` and vendor `extLst` blocks, where it is not a sheet entry.
-      if (name !== 'sheet' || !insideSheetList) {
+      if (depth !== WORKBOOK_CHILD_DEPTH + 1 || name !== 'sheet' || collection !== 'sheets' || namespace !== rootNamespace) {
         return;
       }
       checkElementCount(sheets.length + 1, maxEntries, 'sheet', 'workbook part');
@@ -443,10 +506,8 @@ export function parseWorkbook(xml: string, maxEntries: number = DEFAULT_MAX_PACK
       });
     },
     text(): void {},
-    end(name: string): void {
-      if (name === 'sheets') {
-        insideSheetList = false;
-      }
+    end(): void {
+      namespaces.leave();
     },
   });
   tokenizer.push(xml);

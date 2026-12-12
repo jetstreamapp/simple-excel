@@ -14,6 +14,13 @@ const OFFICE_REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/rel
 
 /** The builder is joined, encoded and pushed to the zip entry once it holds this many UTF-16 units. */
 const FLUSH_THRESHOLD_CHARS = 64 * 1024;
+/**
+ * The most XML one row may serialize to, in UTF-16 units. A row is built whole before anything is flushed, and 16,384
+ * cells of 32,767 characters each is 536M characters (several times that once escaped), which no process survives.
+ * 64 Mi is 4,096 characters in every one of 16,384 columns, and it is the reader's default `limits.maxRowChars`, so
+ * the writer never produces a row its own reader refuses (EC-ROW-SERIALIZED-SIZE).
+ */
+const MAX_ROW_CHARS = 64 * 1024 * 1024;
 /** Excel's hard per-cell limit; a longer string is a repair-dialog error (EC-CELL-32767-LIMIT). */
 const MAX_CELL_CHARS = 32_767;
 /** 2^53: past this a bigint no longer survives the trip through a double, so it is written as text. */
@@ -382,6 +389,9 @@ export class WorksheetWriter {
       this.appendRow(values, styles);
     } catch (reason) {
       this.failure = reason;
+      // The sheet takes no more rows and is never flushed again, so what the refused row built is only held memory.
+      this.pending.length = 0;
+      this.pendingChars = 0;
       return Promise.reject(reason);
     }
     return this.pendingChars >= FLUSH_THRESHOLD_CHARS ? this.flush() : NOTHING_TO_FLUSH;
@@ -468,8 +478,16 @@ export class WorksheetWriter {
     }
 
     this.rowColumns = 0;
+    const rowCharBudget = this.pendingChars + MAX_ROW_CHARS;
     this.append(`<row r="${rowNumberText}">`);
     for (let i = 0; i < values.length; i++) {
+      if (this.pendingChars > rowCharBudget) {
+        throw new XlsxError(
+          'LIMIT_EXCEEDED',
+          `Sheet "${this.sheetName}" row ${rowNumberText} holds more than ${MAX_ROW_CHARS} characters of cell data, more than one row can be written with. Shorten its values or split it into several rows.`,
+          { row: rowNumber, maxRowChars: MAX_ROW_CHARS },
+        );
+      }
       const ref = columnLetters(i) + rowNumberText;
       let styleId = sharedStyle;
       if (styleList !== undefined) {

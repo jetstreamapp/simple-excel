@@ -1,4 +1,5 @@
 import { XlsxError } from '../errors';
+import { throwIfAborted } from '../internal/abort';
 import { isStringLengthError } from '../internal/string-length';
 import { decodeCellText } from '../xml/escape';
 import { XmlTokenizer } from '../xml/tokenizer';
@@ -8,11 +9,14 @@ export interface ParseSharedStringsOptions {
   readonly maxChars: number;
   readonly maxDepth: number;
   readonly maxTextLength: number;
+  /** Checked between chunks; an aborted signal ends the read with `XlsxError('ABORTED')`. */
+  readonly signal?: AbortSignal;
 }
 
 /**
  * A `uniqueCount` past this is either a lie or a hostile file, and preallocating from it is exactly what would hurt;
- * the array still grows on its own past the hint.
+ * the array still grows on its own past the hint. The hint is also held to the items `maxChars` can pay for, so a
+ * caller that lowered the budget is not handed a 32 MB array by a part that only claims to be large.
  */
 const MAX_PREALLOCATED_STRINGS = 4_000_000;
 
@@ -62,7 +66,8 @@ export async function parseSharedStrings(chunks: AsyncIterable<Uint8Array>, opti
           case 'sst': {
             const uniqueCount = Number.parseInt(tokenizer.attr('uniqueCount') ?? '', 10);
             if (Number.isFinite(uniqueCount) && uniqueCount > 0) {
-              strings = Array.from<string>({ length: Math.min(uniqueCount, MAX_PREALLOCATED_STRINGS) });
+              const affordable = Math.floor(options.maxChars / SHARED_STRING_ITEM_CHARS);
+              strings = Array.from<string>({ length: Math.min(uniqueCount, MAX_PREALLOCATED_STRINGS, affordable) });
             }
             break;
           }
@@ -124,8 +129,11 @@ export async function parseSharedStrings(chunks: AsyncIterable<Uint8Array>, opti
   const decoder = new TextDecoder('utf-8');
   try {
     for await (const chunk of chunks) {
+      // Throwing ends the loop, which closes the iterator and with it the inflate behind it.
+      throwIfAborted(options.signal);
       tokenizer.push(decoder.decode(chunk, { stream: true }));
     }
+    throwIfAborted(options.signal);
     // Flush whatever the decoder held back from a multi-byte character split across the last chunk boundary.
     tokenizer.push(decoder.decode());
     tokenizer.end();

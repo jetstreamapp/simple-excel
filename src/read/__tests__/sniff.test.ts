@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { allFixtures, readFixture, type Fixture } from '../../../test/helpers/fixtures';
 import type { SniffResult } from '../../types';
-import { SNIFF_BYTES, sniff } from '../sniff';
+import { inspectCfb, SNIFF_BYTES, sniff } from '../sniff';
 
 function bytes(...values: readonly number[]): Uint8Array {
   return new Uint8Array(values);
@@ -204,5 +204,84 @@ function expectedSniff(fixture: Fixture): SniffResult {
 describe('every fixture sniffs as its catalog entry says', () => {
   it.each(allFixtures().map(fixture => [fixture.id, fixture] as const))('%s', (_id, fixture) => {
     expect(sniff(readFixture(fixture).subarray(0, SNIFF_BYTES))).toBe(expectedSniff(fixture));
+  });
+});
+
+/**
+ * A compound file of 512-byte sectors: sector 0 is the FAT, and the directory is the chain `directorySectors`, four
+ * entries a sector, holding `streamNames` in order. `stray` is written into the first sector that is neither.
+ */
+function compoundFile(directorySectors: readonly number[], streamNames: readonly string[], stray = ''): Uint8Array {
+  const sectorBytes = 512;
+  const sectorCount = Math.max(...directorySectors) + 2;
+  const file = new Uint8Array(sectorBytes * (sectorCount + 1));
+  const view = new DataView(file.buffer);
+  file.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+  view.setUint16(30, 9, true);
+  view.setUint32(48, directorySectors[0] ?? 0, true);
+  for (let index = 0; index < 109; index++) {
+    view.setUint32(76 + index * 4, index === 0 ? 0 : 0xffff_ffff, true);
+  }
+  const offsetOf = (sector: number): number => (sector + 1) * sectorBytes;
+  for (let sector = 0; sector < sectorBytes / 4; sector++) {
+    view.setUint32(offsetOf(0) + sector * 4, 0xffff_ffff, true);
+  }
+  view.setUint32(offsetOf(0), 0xffff_fffd, true);
+  for (const [index, sector] of directorySectors.entries()) {
+    view.setUint32(offsetOf(0) + sector * 4, directorySectors[index + 1] ?? 0xffff_fffe, true);
+  }
+  const writeName = (offset: number, name: string): void => {
+    for (let index = 0; index < name.length; index++) {
+      view.setUint16(offset + index * 2, name.charCodeAt(index), true);
+    }
+  };
+  for (const [index, name] of streamNames.entries()) {
+    const entry = offsetOf(directorySectors[Math.floor(index / 4)] ?? 0) + (index % 4) * 128;
+    writeName(entry, name);
+    view.setUint16(entry + 64, (name.length + 1) * 2, true);
+    file[entry + 66] = index === 0 ? 5 : 2;
+  }
+  if (stray !== '') {
+    const free = Array.from({ length: sectorCount }, (_, sector) => sector).find(
+      sector => sector !== 0 && !directorySectors.includes(sector),
+    );
+    writeName(offsetOf(free ?? sectorCount), stray);
+  }
+  return file;
+}
+
+describe('sniff: compound-file directory (EC-CFB-DIRECTORY-WALK)', () => {
+  const encrypted = ['Root Entry', 'EncryptionInfo', 'EncryptedPackage'];
+  const legacy = ['Root Entry', 'Workbook', 'SummaryInformation'];
+
+  it('finds EncryptedPackage in the directory, wherever its chain runs', () => {
+    expect(sniff(compoundFile([1], encrypted))).toBe('cfb-encrypted');
+    expect(sniff(compoundFile([5, 2, 9], [...legacy, 'a', 'b', 'c', 'd', 'e', 'f', 'EncryptedPackage']))).toBe('cfb-encrypted');
+    expect(sniff(compoundFile([1], legacy))).toBe('cfb-legacy');
+  });
+
+  it('does not take the name in stream data, or a longer name that starts the same, for the stream', () => {
+    expect(sniff(compoundFile([1], legacy, 'EncryptedPackage'))).toBe('cfb-legacy');
+    expect(sniff(compoundFile([1], ['Root Entry', 'EncryptedPackage2']))).toBe('cfb-legacy');
+  });
+
+  it('inspectCfb names the bytes it is missing, and falls back to the marker scan in sniff', () => {
+    const file = compoundFile([120], encrypted);
+    const head = file.subarray(0, 1024);
+    const within = (held: Uint8Array) => (offset: number, length: number) =>
+      offset + length <= held.length ? held.subarray(offset, offset + length) : undefined;
+    expect(inspectCfb(within(head))).toEqual({ offset: 121 * 512, length: 512 });
+    expect(inspectCfb(within(file))).toBe('cfb-encrypted');
+    // The prefix alone holds neither the directory nor the name.
+    expect(sniff(head)).toBe('cfb-legacy');
+  });
+
+  it('gives up on a header or chain that makes no sense', () => {
+    const badShift = compoundFile([1], encrypted);
+    new DataView(badShift.buffer).setUint16(30, 3, true);
+    expect(inspectCfb((offset, length) => badShift.subarray(offset, offset + length))).toBeUndefined();
+    const looping = compoundFile([1], legacy);
+    new DataView(looping.buffer).setUint32(512 + 4, 1, true);
+    expect(inspectCfb((offset, length) => looping.subarray(offset, offset + length))).toBeUndefined();
   });
 });

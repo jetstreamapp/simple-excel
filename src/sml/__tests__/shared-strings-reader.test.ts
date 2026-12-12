@@ -212,3 +212,48 @@ describe('hostile shared-string tables', () => {
     await zip.close();
   });
 });
+
+describe('parseSharedStrings: cancellation and the uniqueCount hint', () => {
+  it('stops between chunks once the signal fires, and closes the stream it was reading', async () => {
+    const controller = new AbortController();
+    let chunksRead = 0;
+    let closed = false;
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      try {
+        const bytes = new TextEncoder().encode(sst('<si><t>abcdefgh</t></si>'.repeat(1000)));
+        for (let offset = 0; offset < bytes.length; offset += 256) {
+          chunksRead++;
+          if (chunksRead === 3) {
+            controller.abort();
+          }
+          yield bytes.subarray(offset, offset + 256);
+        }
+      } finally {
+        closed = true;
+      }
+    }
+    await expect(parseSharedStrings(chunks(), { ...OPTIONS, signal: controller.signal })).rejects.toMatchObject({ code: 'ABORTED' });
+    expect(chunksRead).toBe(3);
+    expect(closed).toBe(true);
+  });
+
+  it('does not preallocate past what maxChars can pay for, whatever uniqueCount claims', async () => {
+    const seen: number[] = [];
+    const original = Array.from;
+    // The hint is the only `Array.from({ length })` call the parser makes.
+    Array.from = function from(this: unknown, ...args: unknown[]): unknown[] {
+      const length = (args[0] as { length?: unknown } | undefined)?.length;
+      if (typeof length === 'number' && !Array.isArray(args[0])) {
+        seen.push(length);
+      }
+      return Reflect.apply(original, Array, args) as unknown[];
+    } as typeof Array.from;
+    try {
+      const options = { ...OPTIONS, maxChars: 10 * SHARED_STRING_ITEM_CHARS };
+      await expect(parseSharedStrings(chunksOf(sst('<si><t>a</t></si>', ' uniqueCount="4000000"')), options)).resolves.toEqual(['a']);
+    } finally {
+      Array.from = original;
+    }
+    expect(seen).toEqual([10]);
+  });
+});
