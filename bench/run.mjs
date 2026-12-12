@@ -5,7 +5,8 @@
  * and `summary.md`. See README.md for the full description.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +27,12 @@ const DEFAULT_NODE_FLAGS = ['--expose-gc', '--max-old-space-size=12288'];
 /** Fixtures up to this many cells are produced by SheetJS (what Jetstream ships); larger ones by office-kit. */
 const SHEETJS_FIXTURE_MAX_CELLS = 2_500_000;
 const LARGE_FIXTURE_PRODUCER = 'office-kit';
+/** `setTimeout` clamps a longer delay to 1 ms, which would turn a huge --timeout into an immediate kill. */
+const MAX_TIMEOUT_SECONDS = 2_147_483;
+/** Runs per cell when --runs is not given: fewer for the shapes that take minutes each. */
+const DEFAULT_RUNS = 3;
+const DEFAULT_RUNS_LARGE = 1;
+const LARGE_SHAPE_MIN_ROWS = 1_000_000;
 
 const HELP = `
 xlsx engine benchmark
@@ -136,6 +143,18 @@ function parseArgs(argv) {
   if (!['materialized', 'stream'].includes(options.source)) {
     throw new Error(`--source must be materialized or stream`);
   }
+  if (options.runs !== null && (!Number.isSafeInteger(options.runs) || options.runs < 1)) {
+    throw new Error('--runs must be a positive integer');
+  }
+  if (!Number.isSafeInteger(options.warmup) || options.warmup < 0) {
+    throw new Error('--warmup must be a non-negative integer');
+  }
+  if (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0 || options.timeoutSeconds > MAX_TIMEOUT_SECONDS) {
+    throw new Error(`--timeout must be a positive number of seconds (at most ${MAX_TIMEOUT_SECONDS})`);
+  }
+  if (!Number.isSafeInteger(options.seed)) {
+    throw new Error('--seed must be an integer');
+  }
   return options;
 }
 
@@ -210,26 +229,74 @@ function buildCellPlan(options) {
   return plan;
 }
 
+/** Changes whenever the dataset generators do, so a fixture built from an older definition is not reused. */
+function datasetFingerprint() {
+  return createHash('sha256')
+    .update(readFileSync(join(BENCH_DIR, 'lib/dataset.mjs')))
+    .digest('hex');
+}
+
+/** The recorded metadata when the fixture on disk is the one this run would build, otherwise null. */
+function reusableFixtureMeta(paths, shape, producer, fingerprint, seed) {
+  if (!existsSync(paths.xlsx) || !existsSync(paths.meta)) {
+    return null;
+  }
+  let meta;
+  try {
+    meta = JSON.parse(readFileSync(paths.meta, 'utf8'));
+  } catch {
+    return null;
+  }
+  const current =
+    meta.seed === seed &&
+    meta.rows === shape.rows &&
+    meta.columns === shape.columns.length &&
+    meta.producer === producer &&
+    meta.datasetFingerprint === fingerprint &&
+    meta.bytes === statSync(paths.xlsx).size;
+  return current ? meta : null;
+}
+
 async function ensureFixture(shape, options, log) {
   const paths = fixturePaths(shape);
-  if (!options.rebuildFixtures && existsSync(paths.xlsx) && existsSync(paths.meta)) {
-    const meta = JSON.parse(readFileSync(paths.meta, 'utf8'));
-    if (meta.seed === options.seed && meta.rows === shape.rows) {
+  const producer = shape.cells <= SHEETJS_FIXTURE_MAX_CELLS ? 'sheetjs' : LARGE_FIXTURE_PRODUCER;
+  const fingerprint = datasetFingerprint();
+  if (!options.rebuildFixtures) {
+    const meta = reusableFixtureMeta(paths, shape, producer, fingerprint, options.seed);
+    if (meta) {
       return { ok: true, meta, path: paths.xlsx };
     }
   }
-  const producer = shape.cells <= SHEETJS_FIXTURE_MAX_CELLS ? 'sheetjs' : LARGE_FIXTURE_PRODUCER;
   log(`fixture ${shape.dataset}/${shape.size} via ${producer} ...`);
-  const result = await runChild(
-    { task: 'fixture', engine: producer, dataset: shape.dataset, size: shape.size, seed: options.seed, fixturePath: paths.xlsx },
-    { nodeFlags: options.nodeFlags, timeoutSeconds: options.timeoutSeconds, onLog: text => process.stderr.write(text) },
-  );
-  if (result.status !== 'ok') {
-    const reason = result.error ? `${result.error.name}: ${result.error.message}` : (result.reason ?? result.status);
+  // Built under temporary names and renamed into place only once complete: a killed or failed producer must
+  // never leave a partial workbook next to metadata that still describes the previous one.
+  const temporary = { xlsx: `${paths.xlsx}.${process.pid}.tmp.xlsx`, meta: `${paths.meta}.${process.pid}.tmp` };
+  const discardTemporary = () => {
+    rmSync(temporary.xlsx, { force: true });
+    rmSync(temporary.meta, { force: true });
+  };
+  const fail = reason => {
+    discardTemporary();
     log(`fixture ${shape.dataset}/${shape.size} FAILED: ${reason}`);
     return { ok: false, reason: `${producer} could not write it — ${reason}` };
+  };
+  discardTemporary();
+  const childResult = await runChild(
+    { task: 'fixture', engine: producer, dataset: shape.dataset, size: shape.size, seed: options.seed, fixturePath: temporary.xlsx },
+    { nodeFlags: options.nodeFlags, timeoutSeconds: options.timeoutSeconds, onLog: text => process.stderr.write(text) },
+  );
+  if (childResult.status !== 'ok') {
+    return fail(childResult.error ? `${childResult.error.name}: ${childResult.error.message}` : (childResult.reason ?? childResult.status));
   }
-  writeFileSync(paths.meta, JSON.stringify(result, null, 2));
+  const writtenBytes = existsSync(temporary.xlsx) ? statSync(temporary.xlsx).size : null;
+  if (writtenBytes === null || writtenBytes === 0 || writtenBytes !== childResult.bytes) {
+    return fail(`the file on disk is ${writtenBytes ?? 'missing'} bytes but the producer reported ${childResult.bytes}`);
+  }
+  const result = { ...childResult, datasetFingerprint: fingerprint };
+  writeFileSync(temporary.meta, JSON.stringify(result, null, 2));
+  rmSync(paths.meta, { force: true }); // without metadata the old workbook is never reused if the renames are interrupted
+  renameSync(temporary.xlsx, paths.xlsx);
+  renameSync(temporary.meta, paths.meta);
   log(
     `fixture ${shape.dataset}/${shape.size} written (${(result.bytes / (1024 * 1024)).toFixed(1)} MB in ${(result.durationMs / 1000).toFixed(1)} s)`,
   );
@@ -264,7 +331,12 @@ async function runBenchmarks(options) {
     resultsDir: resultsDirRelative,
     machine: machineInfo(),
     engines: await describeEngines(options.engines),
-    options: { ...options, nodeFlags: options.nodeFlags, runs: options.runs ?? 3 },
+    // without --runs the count is per cell (recorded on each cell), so one number here would misstate it
+    options: {
+      ...options,
+      nodeFlags: options.nodeFlags,
+      runs: options.runs ?? `${DEFAULT_RUNS} (${DEFAULT_RUNS_LARGE} for >= 1M rows)`,
+    },
     cells: [],
   };
   log(`${plan.length} cells -> ${results.resultsDir}`);
@@ -272,7 +344,7 @@ async function runBenchmarks(options) {
   const fixtureCache = new Map();
 
   for (const [index, { engine, op, shape }] of plan.entries()) {
-    const runs = options.runs ?? (shape.rows >= 1_000_000 ? 1 : 3);
+    const runs = options.runs ?? (shape.rows >= LARGE_SHAPE_MIN_ROWS ? DEFAULT_RUNS_LARGE : DEFAULT_RUNS);
     const cellLabel = `${engine} / ${op} / ${shape.dataset} / ${shape.size} (${shape.rows.toLocaleString('en-US')} rows x ${shape.columns.length} cols)`;
     log(`[${index + 1}/${plan.length}] ${cellLabel}`);
     const spec = {

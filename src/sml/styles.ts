@@ -1,6 +1,8 @@
 import { XlsxError } from '../errors';
+import { throwIfAborted } from '../internal/abort';
 import type { BorderLineStyle, CellStyle, StyleId } from '../types';
 import { escapeAttr } from '../xml/escape';
+import { NamespaceScope } from '../xml/namespace-scope';
 import { XmlTokenizer } from '../xml/tokenizer';
 import { builtinIdForCode, DEFAULT_DATE_FORMAT, FIRST_CUSTOM_NUMFMT_ID, isBuiltinDateId, isDateFormatCode } from './numfmt';
 
@@ -228,17 +230,49 @@ export class StyleRegistry {
    */
   register(style: CellStyle): StyleId {
     validateStyle(style);
-    const numFmtId = this.registerNumFmt(style.numFmt);
-    return this.internXf({
-      numFmtId,
-      fontId: this.registerFont(style.font),
-      fillId: this.registerFill(style.fill),
-      borderId: this.registerBorder(style.border),
-      horizontal: style.alignment?.horizontal ?? '',
-      vertical: style.alignment?.vertical ?? '',
-      wrapText: style.alignment?.wrapText === true,
-      isDate: this.isDateNumFmt(numFmtId),
+    return this.allOrNothing(() => {
+      const numFmtId = this.registerNumFmt(style.numFmt);
+      return this.internXf({
+        numFmtId,
+        fontId: this.registerFont(style.font),
+        fillId: this.registerFill(style.fill),
+        borderId: this.registerBorder(style.border),
+        horizontal: style.alignment?.horizontal ?? '',
+        vertical: style.alignment?.vertical ?? '',
+        wrapText: style.alignment?.wrapText === true,
+        isDate: this.isDateNumFmt(numFmtId),
+      });
     });
+  }
+
+  /**
+   * Run a registration so that a refused style registers nothing: the number format, font, fill and border are
+   * interned before the xf that may be one too many (or a later field that may be invalid), and without this each
+   * refusal would leave them behind, growing `styles.xml` with records no cell can use.
+   */
+  private allOrNothing(registration: () => StyleId): StyleId {
+    const fontCount = this.fonts.length;
+    const fillCount = this.fills.length;
+    const borderCount = this.borders.length;
+    const numFmtCount = this.customNumFmtCodeById.size;
+    try {
+      return registration();
+    } catch (error) {
+      this.fonts.length = fontCount;
+      this.fills.length = fillCount;
+      this.borders.length = borderCount;
+      forgetIdsFrom(this.fontIdByKey, fontCount);
+      forgetIdsFrom(this.fillIdByKey, fillCount);
+      forgetIdsFrom(this.borderIdByKey, borderCount);
+      const firstNewNumFmtId = FIRST_CUSTOM_NUMFMT_ID + numFmtCount;
+      forgetIdsFrom(this.numFmtIdByCode, firstNewNumFmtId);
+      for (const id of this.customNumFmtCodeById.keys()) {
+        if (id >= firstNewNumFmtId) {
+          this.customNumFmtCodeById.delete(id);
+        }
+      }
+      throw error;
+    }
   }
 
   /**
@@ -277,7 +311,7 @@ export class StyleRegistry {
     } else if (xf.isDate) {
       derived = styleId;
     } else {
-      derived = this.internXf({ ...xf, numFmtId: this.registerNumFmt(DEFAULT_DATE_FORMAT), isDate: true });
+      derived = this.allOrNothing(() => this.internXf({ ...xf, numFmtId: this.registerNumFmt(DEFAULT_DATE_FORMAT), isDate: true }));
     }
     this.dateStyleByStyleId[styleId] = derived;
     return derived;
@@ -468,6 +502,15 @@ export class StyleRegistry {
   }
 }
 
+/** Drop every key whose id is `firstId` or later: the ones a registration that was then refused had added. */
+function forgetIdsFrom(idByKey: Map<string, number>, firstId: number): void {
+  for (const [key, id] of idByKey) {
+    if (id >= firstId) {
+      idByKey.delete(key);
+    }
+  }
+}
+
 function cellXfXml(xf: CellXf): string {
   let attributes = `numFmtId="${xf.numFmtId}" fontId="${xf.fontId}" fillId="${xf.fillId}" borderId="${xf.borderId}" xfId="0"`;
   if (xf.numFmtId !== 0) {
@@ -525,6 +568,9 @@ export interface ParsedStyles {
   readonly formatsIgnored: boolean;
 }
 
+/** `<numFmts>` and `<cellXfs>` are children of the `<styleSheet>` root; their entries sit one level below. */
+const STYLE_COLLECTION_DEPTH = 2;
+
 export interface ParseStylesOptions {
   readonly maxDepth: number;
   /** Characters one text node may hold; the part has none worth keeping, so this only bounds what is skipped. */
@@ -536,7 +582,9 @@ export interface ParseStylesOptions {
 /**
  * Read what the reader needs from `xl/styles.xml`: for every `cellXfs` entry, whether it renders as a date
  * (EC-DATE-DETECTION-VIA-NUMFMT). Only `<cellXfs>` counts - `<cellStyleXfs>` and `<dxfs>` hold `<xf>` and
- * `<numFmt>` elements of their own that `c/@s` never indexes (primer 7.2). `applyNumberFormat` is deliberately
+ * `<numFmt>` elements of their own that `c/@s` never indexes (primer 7.2) - and only the style sheet's own
+ * `<numFmts>` and `<cellXfs>`: direct children of the root in the root's namespace, never the same local names
+ * inside an `<extLst>` payload or in another namespace (EC-FOREIGN-NAMESPACE-ELEMENTS). `applyNumberFormat` is deliberately
  * ignored: it declares that the xf overrides its parent cell style, while Excel renders the xf's own `numFmtId`
  * either way, so honouring it would hide dates from producers that leave the flag off.
  *
@@ -554,15 +602,29 @@ export async function parseStyles(chunks: AsyncIterable<Uint8Array>, options: Pa
   /** Whether each custom number format renders a date, by id; a later `<numFmt>` with the same id wins. */
   const isDateByNumFmtId = new Map<number, boolean>();
   const numFmtIdByXf: number[] = [];
-  const openElements: string[] = [];
+  const namespaces = new NamespaceScope();
+  let rootNamespace = '';
+  /** The child of the root the scan is inside, `''` when it is not one of the style sheet's own. */
+  let collection = '';
   let numFmtCount = 0;
   let formatsIgnored = false;
   const tokenizer = new XmlTokenizer(
     {
       start(name: string): void {
-        const parent = openElements.at(-1);
-        openElements.push(name);
-        if (name === 'numFmt' && parent === 'numFmts') {
+        const namespace = namespaces.enter(tokenizer);
+        const depth = tokenizer.depth;
+        if (depth === 1) {
+          rootNamespace = namespace;
+          return;
+        }
+        if (depth === STYLE_COLLECTION_DEPTH) {
+          collection = namespace === rootNamespace ? name : '';
+          return;
+        }
+        if (depth !== STYLE_COLLECTION_DEPTH + 1 || namespace !== rootNamespace) {
+          return;
+        }
+        if (name === 'numFmt' && collection === 'numFmts') {
           if (++numFmtCount > MAX_READ_CELL_FORMATS) {
             formatsIgnored = true;
             return;
@@ -574,7 +636,7 @@ export async function parseStyles(chunks: AsyncIterable<Uint8Array>, options: Pa
           }
           return;
         }
-        if (name === 'xf' && parent === 'cellXfs') {
+        if (name === 'xf' && collection === 'cellXfs') {
           if (numFmtIdByXf.length >= MAX_READ_CELL_FORMATS) {
             formatsIgnored = true;
             return;
@@ -585,7 +647,7 @@ export async function parseStyles(chunks: AsyncIterable<Uint8Array>, options: Pa
       },
       text(): void {},
       end(): void {
-        openElements.pop();
+        namespaces.leave();
       },
     },
     { maxDepth: options.maxDepth, maxTextLength: options.maxTextLength },
@@ -593,9 +655,7 @@ export async function parseStyles(chunks: AsyncIterable<Uint8Array>, options: Pa
 
   const decoder = new TextDecoder('utf-8');
   for await (const chunk of chunks) {
-    if (options.signal?.aborted === true) {
-      throw new XlsxError('ABORTED', 'Reading this spreadsheet was cancelled.');
-    }
+    throwIfAborted(options.signal);
     tokenizer.push(decoder.decode(chunk, { stream: true }));
   }
   // Flush whatever the decoder held back from a multi-byte character split across the last chunk boundary.

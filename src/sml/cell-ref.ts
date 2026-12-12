@@ -26,7 +26,8 @@ function buildColumnLetters(columnIndex: number): string {
 
 /** 0-based column index to letters (`0 -> 'A'`, `26 -> 'AA'`); cached, so repeated calls allocate nothing. */
 export function columnLetters(columnIndex: number): string {
-  const cached = columnLettersCache[columnIndex];
+  // The type check comes first: `columnLettersCache['length']` or `['map']` is an inherited property, not a column.
+  const cached = typeof columnIndex === 'number' ? columnLettersCache[columnIndex] : undefined;
   if (cached !== undefined) {
     return cached;
   }

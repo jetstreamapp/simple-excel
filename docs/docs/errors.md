@@ -76,7 +76,7 @@ what the file actually is instead of seeing a zip or XML failure.
 
 | Code         | Fires when                                                                                                                                                                         | Message intent                                                 |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `ENCRYPTED`  | A CFB container holding an `EncryptedPackage` stream — a password-protected workbook                                                                                               | Remove the password in Excel and save again as `.xlsx`         |
+| `ENCRYPTED`  | A CFB container whose directory holds an `EncryptedPackage` stream — a password-protected workbook                                                                                 | Remove the password in Excel and save again as `.xlsx`         |
 | `LEGACY_XLS` | A CFB container without encryption: a BIFF `.xls` workbook                                                                                                                         | It is a legacy Excel 97-2003 file; re-save it as `.xlsx`       |
 | `XLSB`       | A zip whose main part is binary (`.xlsb`)                                                                                                                                          | It is an Excel Binary Workbook; re-save it as `.xlsx`          |
 | `ODS`        | A zip with an OpenDocument `mimetype` entry                                                                                                                                        | It is an OpenDocument spreadsheet; open it and save as `.xlsx` |
@@ -107,7 +107,7 @@ names both correctly).
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `ZIP_TRUNCATED`       | The central directory or an entry runs past the end of the input, or a deflate stream ends early                                   |
 | `ZIP_BOMB`            | A part declares, or inflates to, more than `limits.maxInflatedBytes`, or inflates more than 4 KB past the size its header declares |
-| `ZIP_DUPLICATE_ENTRY` | Two central-directory entries normalize to the same name                                                                           |
+| `ZIP_DUPLICATE_ENTRY` | Two central-directory entries normalize to the same name, or to names that differ only in ASCII letter case                        |
 | `ZIP_UNSUPPORTED`     | An entry uses a compression method other than stored or deflate, or is itself encrypted                                            |
 | `ZIP_CRC_MISMATCH`    | An entry's bytes do not match the CRC-32 recorded for it                                                                           |
 
@@ -135,21 +135,24 @@ character references and nothing else, so there is no entity-expansion surface t
 
 `LIMIT_EXCEEDED` covers every configurable cap, with the limit and the observed value in `detail`:
 
-| Hit                                                                      | Configured by                        |
-| ------------------------------------------------------------------------ | ------------------------------------ |
-| Too many parts in the archive                                            | `limits.maxEntries`                  |
-| Too many sheets, relationships or content types listed in a package part | `limits.maxEntries`                  |
-| A part read whole is too large                                           | `limits.maxPartBytes`                |
-| Shared-string table too large                                            | `limits.maxSharedStringChars`        |
-| XML nested too deep                                                      | `limits.maxXmlDepth`                 |
-| One cell, shared string or text node too long                            | `limits.maxTextLength`               |
-| One row holds too much text                                              | `limits.maxRowChars`                 |
-| `toObjects()` would hold more record cells (records × keys)              | `limits.maxObjectCells`              |
-| A string longer than the JavaScript engine can build                     | — (only with limits raised that far) |
-| A cell past the column cap for this read                                 | `RowsOptions.maxColumns`             |
-| A cell reference past column XFD                                         | — (`EC-REF-BEYOND-XFD`)              |
-| More bytes than a memory sink allows                                     | `collectToBytes({ maxBytes })`       |
-| A declared size beyond what can be addressed                             | —                                    |
+| Hit                                                                                          | Configured by                        |
+| -------------------------------------------------------------------------------------------- | ------------------------------------ |
+| Too many parts in the archive                                                                | `limits.maxEntries`                  |
+| Too many sheets, relationships or content types listed in a package part                     | `limits.maxEntries`                  |
+| A part read whole is too large                                                               | `limits.maxPartBytes`                |
+| Shared-string table too large                                                                | `limits.maxSharedStringChars`        |
+| XML nested too deep                                                                          | `limits.maxXmlDepth`                 |
+| One cell, shared string or text node too long                                                | `limits.maxTextLength`               |
+| One row holds too much text                                                                  | `limits.maxRowChars`                 |
+| `toObjects()` would hold more record cells (records × keys)                                  | `limits.maxObjectCells`              |
+| A string longer than the JavaScript engine can build                                         | — (only with limits raised that far) |
+| A cell past the column cap for this read                                                     | `RowsOptions.maxColumns`             |
+| A cell reference past column XFD                                                             | — (`EC-REF-BEYOND-XFD`)              |
+| More bytes than a memory sink allows                                                         | `collectToBytes({ maxBytes })`       |
+| A zip directory declared far larger than its entries can need (`EC-ZIP-DIRECTORY-PADDING`)   | —                                    |
+| More than 256 XML namespace declarations in scope at once (`EC-NAMESPACE-DECLARATION-FLOOD`) | —                                    |
+| A written row past 64 Mi characters of XML (`EC-ROW-SERIALIZED-SIZE`)                        | —                                    |
+| A declared size beyond what can be addressed                                                 | —                                    |
 
 Raising a limit is a deliberate act: the defaults are sized so a hostile upload fails fast rather than taking the
 process with it. See [Reading](./reading.md#limits).

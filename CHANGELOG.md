@@ -4,6 +4,70 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** an archive with two entries whose names differ only in ASCII letter case (`xl/worksheets/Sheet1.xml`
+  and `sheet1.xml`) is refused with `ZIP_DUPLICATE_ENTRY`, as an exact duplicate already was. OPC counts them as one
+  part name, and which one was read used to depend on the relationship target's spelling
+  (`EC-ZIP-DUPLICATE-ENTRIES`).
+- **Breaking:** a package whose main part is not a `<workbook>` document is `NOT_XLSX` (`detail.root` names the root
+  element) instead of opening as a workbook with no sheets.
+- **Breaking:** `writeRow` rejects with `LIMIT_EXCEEDED` once one row passes 64 Mi characters of XML, the reader's
+  default `limits.maxRowChars`. A row is serialized whole before it is flushed, and 16,384 cells of 32,767
+  characters each would otherwise exhaust memory with every value inside Excel's limits (`EC-ROW-SERIALIZED-SIZE`).
+
+### Fixed
+
+- The encrypted-or-legacy decision for a compound file follows the file's directory instead of searching the first
+  64 KiB for the name `EncryptedPackage`: a password-protected workbook whose directory sits further in is
+  `ENCRYPTED` rather than `LEGACY_XLS`, and a legacy `.xls` whose data contains that text is no longer `ENCRYPTED`
+  (`EC-CFB-DIRECTORY-WALK`). `sniff()` does the same for the bytes it is given.
+- `[Content_Types].xml` overrides are matched without ASCII case, like part names, so a `.docx` or `.pptx` whose
+  override spells the main part differently from its relationship is recognized as one.
+- A numeric character reference to a code point XML does not allow (`&#1;`, `&#xFFFF;`) stays as written, as
+  `&#0;` and a lone surrogate already did, instead of putting the control character in a cell value.
+- A style refused at the 65,490 cell-style ceiling registers nothing: its number format, font, fill and border no
+  longer stay behind in `styles.xml`.
+- `toFile` reports a path Node refuses outright (one holding a NUL) as a sticky `IO_ERROR`, and writes a target whose
+  name is too long to carry the `.<name>.<random>.partial` affixes through `.simple-excel.<random>.partial`.
+- `toWritable` turns a throw from the stream's `write`, `end` or `destroy` into the same sticky `IO_ERROR` an
+  `'error'` event gives; `abort()` no longer rejects when `destroy` throws.
+- `columnLetters` validates its argument before the cache lookup, so `columnLetters('length')` from untyped code
+  throws `ROW_OUT_OF_RANGE` instead of returning an array property.
+- **`npm run release` releases the commit it verified.** The branch could move while the
+  confirmation prompt was open, and the workflow would then publish the newer commit under a
+  version derived from the older changelog. The branch is now re-checked after the prompt and the
+  commit is passed to the workflow, which fails if the branch has moved past it.
+- **`npm run release` watches its own run.** It took the newest run that appeared after
+  dispatching, which could be someone else's. Each dispatch now carries a correlation id that is
+  shown in the run name and matched exactly. Releases are also limited to one at a time.
+- **A heading inside a fenced code block or HTML comment in `[Unreleased]` is no longer read as a
+  changelog section**, so an entry that shows a heading in an example cannot change the bump. An
+  unclosed fence or comment is an error.
+
+### Security
+
+- Elements in a foreign namespace, or inside an `<extLst>` payload, are no longer read as the workbook's sheets and
+  date system or the style sheet's number formats and cell formats: only elements in the part's own namespace count,
+  where the schema puts them. Excel skips such content, so a file could show an importer sheets or dates a reviewer never saw
+  (`EC-FOREIGN-NAMESPACE-ELEMENTS`).
+  A workbook or styles part with more than 256 namespace declarations in scope at once is `LIMIT_EXCEEDED`
+  (`EC-NAMESPACE-DECLARATION-FLOOD`).
+- A relationship type is matched exactly, in the Transitional, Strict or OPC namespace. A custom type that merely
+  ended in `/relationships/officeDocument`, `/styles` or `/sharedStrings` could point the reader at a different
+  workbook, styles or shared-string part than Excel opens (`EC-REL-TYPE-FOREIGN-NAMESPACE`).
+- The `signal` given to `openWorkbook` now stops the shared-string table as well: it was inflated and parsed to
+  the end after the caller had cancelled.
+- A zip central directory that declares more than 64 KiB plus 4 KiB per entry is `LIMIT_EXCEEDED` before it is
+  read; its declared size alone used to decide a single allocation (`EC-ZIP-DIRECTORY-PADDING`).
+- The shared-string table's preallocation from `uniqueCount` is held to what `limits.maxSharedStringChars` can pay
+  for, so a lowered limit also bounds what a part that only claims to be large can allocate.
+- **The release workflow validates its inputs before any credential is created.** The `version`
+  input was passed to release-it as a bare argument, and release-it runs `--hooks.*=<command>`
+  options in a shell, so anyone able to dispatch the workflow could run commands with the release
+  token. The input must now be `auto`, `major`, `minor`, `patch` or `x.y.z`, and is passed as
+  `--increment=<value>`. The workflow also refuses to run from any ref but the default branch.
+
 ## [0.3.0] - 2026-11-12
 
 ### Added

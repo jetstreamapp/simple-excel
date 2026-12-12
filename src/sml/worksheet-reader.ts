@@ -1,4 +1,5 @@
 import { XlsxError } from '../errors';
+import { throwIfAborted } from '../internal/abort';
 import { isStringLengthError } from '../internal/string-length';
 import type { CellErrorCode, CellValue, OpenOptions, RawCell, ReadWarning, ReadWarningCode, RowsOptions } from '../types';
 import { decodeCellText } from '../xml/escape';
@@ -208,12 +209,6 @@ function classifyStringLengthError(error: unknown): unknown {
     undefined,
     { cause: error },
   );
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted === true) {
-    throw new XlsxError('ABORTED', 'Reading this spreadsheet was cancelled.');
-  }
 }
 
 interface ParserOptions {

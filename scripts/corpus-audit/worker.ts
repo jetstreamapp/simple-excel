@@ -14,6 +14,10 @@
  *   6. objects    - toObjects() of the first worksheet against sheet_to_json (Jetstream's actual call), by source row.
  *   7. roundtrip  - our dump through our writer and back through our reader.
  *
+ * A phase that would fill more than DENSE_WORK_LIMIT slots (a row counts as one, and so does every column out to the
+ * last cell of its row, or of the range for sheet_to_json) is skipped with a `dense-work-budget` reason: a stray cell at
+ * XFD1048576 is one cell to the DUMP_CELL_LIMIT gate and seventeen billion to a loop over the used rectangle.
+ *
  *   tsx scripts/corpus-audit/worker.ts <file.xlsx>
  */
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
@@ -37,6 +41,17 @@ import {
 
 /** Past this many cells the comparison dumps (ours and SheetJS's, fully materialized) are skipped. */
 const DUMP_CELL_LIMIT = 3_000_000;
+/** Rows plus cell slots a materializing phase may fill (our dump, SheetJS's dump, sheet_to_json's rectangle). */
+const DENSE_WORK_LIMIT = 4 * DUMP_CELL_LIMIT;
+const DENSE_WORK_REASON = 'dense-work-budget';
+
+/** A phase stopped before filling more than `DENSE_WORK_LIMIT` slots; the message is the skip reason to record. */
+class DenseWorkExceeded extends Error {}
+
+/** The skip reason recorded for `what`. */
+function denseWorkSkip(what: string): string {
+  return `${DENSE_WORK_REASON}: ${what} is over ${DENSE_WORK_LIMIT} slots`;
+}
 const SAMPLE_MISMATCHES = 8;
 /**
  * A stream pass slower than this many times SheetJS's read of the same file is timed twice more and the best of the
@@ -86,6 +101,10 @@ export interface WorkerResult {
     bestMs?: number;
   };
   dumpSkipped?: string;
+  /** Why the SheetJS dump and the parity comparison were not built (`dense-work-budget: ...`). */
+  paritySkipped?: string;
+  /** Why the objects phase did not run sheet_to_json (`dense-work-budget: ...`). */
+  objectsSkipped?: string;
   sheetjs?: {
     ok: boolean;
     error?: string;
@@ -288,15 +307,23 @@ function droppedSheets(
   return { sheets, reason, error };
 }
 
-/** Phase 3: `test/helpers/dump.ts`, over bytes already in memory. */
+/**
+ * Phase 3: `test/helpers/dump.ts`, over bytes already in memory. With blankRows a lone cell far down a sheet is a row
+ * for every row above it, so the rows and cells kept are counted and `DenseWorkExceeded` thrown past the budget.
+ */
 async function ourDump(bytes: Uint8Array): Promise<TypedDump> {
   const workbook = await openWorkbook(bytes, { dates: 'utc', errors: 'object' });
   const sheets: TypedDump['sheets'] = [];
+  let slots = 0;
   try {
     for (const info of workbook.sheets) {
       const rows: TypedValue[][] = [];
       if (info.kind === 'worksheet') {
         for await (const row of workbook.sheet(info.index).rows({ blankRows: true })) {
+          slots += row.length + 1;
+          if (slots > DENSE_WORK_LIMIT) {
+            throw new DenseWorkExceeded(denseWorkSkip('our dump'));
+          }
           rows.push(row.map(value => toTyped(value, 'utc')));
         }
       }
@@ -393,17 +420,52 @@ function objectsRange(worksheet: XLSX.WorkSheet): { range: XLSX.Range; widened: 
   };
 }
 
+/**
+ * How many columns each row of the cells SheetJS parsed needs (its last cell's column, plus one) and the last row with
+ * a cell (0-based, -1 for none). Rows without a cell are not in the map.
+ */
+function parsedRowWidths(worksheet: XLSX.WorkSheet): { lastRow: number; widths: Map<number, number> } {
+  const widths = new Map<number, number>();
+  let lastRow = -1;
+  for (const key of Object.keys(worksheet)) {
+    if (key.startsWith('!')) {
+      continue;
+    }
+    const { r, c } = XLSX.utils.decode_cell(key);
+    lastRow = Math.max(lastRow, r);
+    if (c + 1 > (widths.get(r) ?? 0)) {
+      widths.set(r, c + 1);
+    }
+  }
+  return { lastRow, widths };
+}
+
+/**
+ * SheetJS's typed dump, each row built only out to its own last parsed cell: the cells past it are the trailing nulls
+ * `normalizeRows` trims, so nothing is lost against the full used rectangle, and a stray cell in a far column costs its
+ * own row rather than every row. Throws `DenseWorkExceeded` when the workbook's rows and row widths pass the budget.
+ */
 function sheetjsDump(workbook: XLSX.WorkBook): TypedDump {
   const states = workbook.Workbook?.Sheets ?? [];
+  let slots = 0;
   const sheets = workbook.SheetNames.map((name, index) => {
     const worksheet = workbook.Sheets[name];
     const rows: TypedValue[][] = [];
     // EC-CHARTSHEET-CACHED-SERIES: a chartsheet has no cells; SheetJS invents them from the chart's <c:numCache>.
-    const extent = worksheet && worksheet['!type'] !== 'chart' ? parsedExtent(worksheet) : null;
-    if (worksheet && extent) {
-      for (let r = 0; r <= extent.rows; r++) {
+    if (worksheet && worksheet['!type'] !== 'chart') {
+      const { lastRow, widths } = parsedRowWidths(worksheet);
+      slots += lastRow + 1;
+      for (const width of widths.values()) {
+        slots += width;
+      }
+      // Not `slots > limit`: a NaN from a cell key SheetJS could not decode must not pass.
+      if (!(slots <= DENSE_WORK_LIMIT)) {
+        throw new DenseWorkExceeded(denseWorkSkip('the SheetJS dump'));
+      }
+      for (let r = 0; r <= lastRow; r++) {
         const row: TypedValue[] = [];
-        for (let c = 0; c <= extent.columns; c++) {
+        const width = widths.get(r) ?? 0;
+        for (let c = 0; c < width; c++) {
           row.push(sheetjsTyped(worksheet[a1(r, c)] as XLSX.CellObject | undefined));
         }
         rows.push(row);
@@ -459,14 +521,16 @@ function allBlank(record: Record<string, unknown>, keys: readonly string[]): boo
 
 /**
  * Phase 6: Jetstream's parseWorkbook against toObjects(), first sheet only, records lined up by source row. `raw` is
- * the raw XML of the workbook's sheets, which proves the shapes the SheetJS-side rules name.
+ * the raw XML of the workbook's sheets, which proves the shapes the SheetJS-side rules name. sheet_to_json builds a key
+ * for every column of every row of its range (defval), and the range is the workbook's own `<dimension>` or its
+ * farthest cell, so a range of more than DENSE_WORK_LIMIT slots is not handed to it: `{ skipped }` is the reason.
  */
 async function objectsParity(
   bytes: Uint8Array,
   sheetjs: XLSX.WorkBook,
   dropped: NonNullable<WorkerResult['sheetjs']>['dropped'],
   raw: RawSheets,
-): Promise<NonNullable<WorkerResult['objects']>> {
+): Promise<NonNullable<WorkerResult['objects']> | { skipped: string }> {
   const firstName = sheetjs.SheetNames[0];
   const firstSheet = firstName ? sheetjs.Sheets[firstName] : undefined;
   const known: Record<string, number> = {};
@@ -482,6 +546,13 @@ async function objectsParity(
   const sheet = firstSheet && !isChart ? firstSheet : undefined;
   const planned = sheet ? objectsRange(sheet) : undefined;
   let range = planned?.range;
+  if (range) {
+    // Doubles, so a row or column count out of any sheet's bounds makes the product large or NaN, never a small number.
+    const area = (range.e.r - range.s.r + 1) * (range.e.c - range.s.c + 1);
+    if (!(area <= DENSE_WORK_LIMIT)) {
+      return { skipped: denseWorkSkip(`sheet_to_json over ${XLSX.utils.encode_range(range)}`) };
+    }
+  }
   if (planned?.widened) {
     note('sheetjs-dimension-from-hint');
   }
@@ -795,7 +866,11 @@ async function main(): Promise<void> {
     try {
       ours = await timed(result, 'dump', () => ourDump(bytes));
     } catch (error) {
-      result.ours = { ...result.ours, ok: false, error: { ...errorInfo(error), message: `dump pass: ${errorInfo(error).message}` } };
+      if (error instanceof DenseWorkExceeded) {
+        result.dumpSkipped = error.message;
+      } else {
+        result.ours = { ...result.ours, ok: false, error: { ...errorInfo(error), message: `dump pass: ${errorInfo(error).message}` } };
+      }
     }
   } else if (streamed) {
     result.dumpSkipped = `${result.ours?.cells} cells > ${DUMP_CELL_LIMIT}`;
@@ -840,25 +915,44 @@ async function main(): Promise<void> {
   }
 
   if (ours && sheetjs) {
-    const theirs = sheetjsDump(sheetjs);
-    const dropped = result.sheetjs?.dropped;
-    const knownSheets = new Map(dropped?.reason ? dropped.sheets.map(name => [name, dropped.reason as string]) : []);
-    const dumps = { expected: theirs, actual: ours };
+    const actualDump = ours;
     const workbook = sheetjs;
     const raw = new RawSheets(bytes);
-    // The facts a rule needs about SheetJS's cell, proven from that cell and the raw sheet XML only when asked.
-    const explain = (expected: unknown, actual: unknown, where: { sheet: string; cell: string }): string | null => {
-      const index = workbook.SheetNames.indexOf(where.sheet);
-      const cell = where.cell ? (workbook.Sheets[where.sheet]?.[where.cell] as XLSX.CellObject | undefined) : undefined;
-      return knownSheetjsDivergence(expected, actual, {
-        textCellWithoutValue: () => index >= 0 && cell?.v === '' && raw.textCellWithoutValue(index, where.cell),
-        sheetjsError: () => cell?.t === 'e',
-        strCellText: () => (index >= 0 && where.cell ? raw.strCellText(index, where.cell) : undefined),
-      });
-    };
-    result.parity = await timed(result, 'compare', async () => summarize(compareDumps(theirs, ours), explain, knownSheets, dumps));
+    let theirs: TypedDump | undefined;
     try {
-      result.objects = await timed(result, 'objects', () => objectsParity(bytes, workbook, result.sheetjs?.dropped, raw));
+      theirs = sheetjsDump(workbook);
+    } catch (error) {
+      if (!(error instanceof DenseWorkExceeded)) {
+        throw error;
+      }
+      result.paritySkipped = error.message;
+    }
+    if (theirs) {
+      const expectedDump = theirs;
+      const dropped = result.sheetjs?.dropped;
+      const knownSheets = new Map(dropped?.reason ? dropped.sheets.map(name => [name, dropped.reason as string]) : []);
+      const dumps = { expected: expectedDump, actual: actualDump };
+      // The facts a rule needs about SheetJS's cell, proven from that cell and the raw sheet XML only when asked.
+      const explain = (expected: unknown, actual: unknown, where: { sheet: string; cell: string }): string | null => {
+        const index = workbook.SheetNames.indexOf(where.sheet);
+        const cell = where.cell ? (workbook.Sheets[where.sheet]?.[where.cell] as XLSX.CellObject | undefined) : undefined;
+        return knownSheetjsDivergence(expected, actual, {
+          textCellWithoutValue: () => index >= 0 && cell?.v === '' && raw.textCellWithoutValue(index, where.cell),
+          sheetjsError: () => cell?.t === 'e',
+          strCellText: () => (index >= 0 && where.cell ? raw.strCellText(index, where.cell) : undefined),
+        });
+      };
+      result.parity = await timed(result, 'compare', async () =>
+        summarize(compareDumps(expectedDump, actualDump), explain, knownSheets, dumps),
+      );
+    }
+    try {
+      const outcome = await timed(result, 'objects', () => objectsParity(bytes, workbook, result.sheetjs?.dropped, raw));
+      if ('skipped' in outcome) {
+        result.objectsSkipped = outcome.skipped;
+      } else {
+        result.objects = outcome;
+      }
     } catch (error) {
       result.objects = { pass: false, rows: 0, headersMatch: false, mismatches: 0, samples: [], error: errorInfo(error) };
     }

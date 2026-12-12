@@ -550,3 +550,67 @@ describe('XmlTokenizer throughput', () => {
     expect(textCount).toBe(4 * 4000 * blockCount);
   }, 120_000);
 });
+
+describe("XmlTokenizer: references outside XML's Char production", () => {
+  it('leaves a reference to a forbidden code point as written, in text and in attributes', () => {
+    const forbidden = ['&#0;', '&#1;', '&#x8;', '&#11;', '&#xC;', '&#x1F;', '&#xD800;', '&#xDFFF;', '&#xFFFE;', '&#xFFFF;', '&#x110000;'];
+    for (const reference of forbidden) {
+      expect(collect([`<a t="${reference}">x${reference}y</a>`]), reference).toEqual([
+        `start:a t=${JSON.stringify(reference)} depth=1`,
+        `text:${JSON.stringify(`x${reference}y`)}`,
+        'end:a',
+      ]);
+    }
+  });
+
+  it('decodes every reference to a legal code point, whitespace controls included', () => {
+    expect(collect(['<a>&#9;&#xA;&#13;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;</a>'])).toEqual([
+      'start:a depth=1',
+      `text:${JSON.stringify('\t\n\r \ud7ff\ue000\ufffd\u{10000}\u{10ffff}')}`,
+      'end:a',
+    ]);
+  });
+
+  it('keeps a forbidden reference literal when a chunk boundary splits it', () => {
+    expect(collect(['<a>x&#', '1;y</a>'])).toEqual(['start:a depth=1', 'text:"x&#1;y"', 'end:a']);
+  });
+});
+
+describe('XmlTokenizer.prefix', () => {
+  it('reports the namespace prefix of the element being started, and nothing outside the callback', () => {
+    const prefixes: string[] = [];
+    const tokenizer: XmlTokenizer = new XmlTokenizer({
+      start(name: string): void {
+        prefixes.push(`${tokenizer.prefix()}|${name}`);
+      },
+      text(): void {},
+      end(): void {
+        prefixes.push(`end:${tokenizer.prefix()}`);
+      },
+    });
+    tokenizer.push('<x:a xmlns:x="u"><b/><long.prefix:c d:e="1"/></x:a>');
+    tokenizer.end();
+    expect(prefixes).toEqual(['x|a', '|b', 'end:', 'long.prefix|c', 'end:', 'end:']);
+    expect(tokenizer.prefix()).toBe('');
+  });
+});
+
+describe('XmlTokenizer namespace declarations', () => {
+  it("hands over the running element's declarations, entities decoded, and keeps them out of attr()", () => {
+    const seen: string[] = [];
+    const tokenizer: XmlTokenizer = new XmlTokenizer({
+      start(name: string): void {
+        const bindings = new Map<string, string>();
+        tokenizer.readNamespaceDeclarations(bindings);
+        const listed = [...bindings].map(([prefix, uri]) => `${prefix}=${uri}`).join(',');
+        seen.push(`${name}#${tokenizer.namespaceDeclarationCount}[${listed}] r=${tokenizer.attr('r') ?? '-'}`);
+      },
+      text(): void {},
+      end(): void {},
+    });
+    tokenizer.push(`<a xmlns="u:1" xmlns:r='u:2&amp;x' xmlns:long.p="u:3" r="1"><b/><c xmlns=""/></a>`);
+    tokenizer.end();
+    expect(seen).toEqual(['a#3[=u:1,r=u:2&x,long.p=u:3] r=1', 'b#0[] r=-', 'c#1[=] r=-']);
+    expect(tokenizer.namespaceDeclarationCount).toBe(0);
+  });
+});

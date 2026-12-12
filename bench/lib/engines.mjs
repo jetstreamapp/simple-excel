@@ -1,5 +1,4 @@
 import { readdirSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 
 /**
  * Engine registry. Every `engines/<name>.mjs` exports the engine interface documented in the README
@@ -23,7 +22,8 @@ export async function loadEngine(name) {
   if (!listEngineNames().includes(name)) {
     throw new Error(`Unknown engine "${name}". Known: ${listEngineNames().join(', ')}`);
   }
-  const module = await import(pathToFileURL(new URL(`${name}.mjs`, ENGINES_DIR).pathname).href);
+  // the URL is already percent-encoded: going through `.pathname` and `pathToFileURL` would encode it twice
+  const module = await import(new URL(`${name}.mjs`, ENGINES_DIR).href);
   const engine = typeof module.load === 'function' ? await module.load() : module;
   return { name, ...engine, skipReason: module.skipReason ?? engine.skipReason };
 }

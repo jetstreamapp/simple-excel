@@ -8,8 +8,8 @@
  * (out of memory, native crash) is recorded as `crash` with its exit code, signal and stderr tail.
  */
 import { fork } from 'node:child_process';
-import { appendFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, truncateSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const { values: options, positionals } = parseArgs({
@@ -28,6 +28,20 @@ if (!directory) {
   process.exit(2);
 }
 
+/** A numeric option as a positive whole number; anything else (0, -1, 1.5, 'abc', '') ends the run before it starts. */
+function positiveInteger(name: string, value: string): number {
+  const parsed = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    console.error(`--${name} must be a positive whole number, got '${value}'`);
+    process.exit(2);
+  }
+  return parsed;
+}
+const jobs = positiveInteger('jobs', options.jobs);
+const timeoutSeconds = positiveInteger('timeout', options.timeout);
+const heapMb = positiveInteger('heap', options.heap);
+const limit = options.limit === undefined ? undefined : positiveInteger('limit', options.limit);
+
 function listFiles(root: string): string[] {
   const files: string[] = [];
   const walk = (current: string): void => {
@@ -44,24 +58,59 @@ function listFiles(root: string): string[] {
   return files.sort();
 }
 
-const outPath = resolve(options.out);
-const done = new Set<string>();
-if (existsSync(outPath)) {
-  for (const line of readFileSync(outPath, 'utf8').split('\n')) {
-    if (line.trim()) {
-      done.add((JSON.parse(line) as { file: string }).file);
+/**
+ * The files an earlier run recorded. A run killed mid-append leaves a last line with no newline: when that line does
+ * not parse it is cut off the file (its workbook runs again), and when it does it is kept and given its newline, so the
+ * next record starts on a line of its own. A line that does not parse anywhere else is corruption and throws.
+ */
+function loadDone(resultsPath: string): Set<string> {
+  const found = new Set<string>();
+  if (!existsSync(resultsPath)) {
+    return found;
+  }
+  const buffer = readFileSync(resultsPath);
+  const lines = buffer.toString('utf8').split('\n');
+  const tail = lines.pop() as string;
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) {
+      continue;
+    }
+    try {
+      found.add((JSON.parse(line) as { file: string }).file);
+    } catch (error) {
+      throw new Error(`${resultsPath} line ${index + 1} is not a JSON record: ${(error as Error).message}`, { cause: error });
     }
   }
+  if (tail !== '') {
+    let tailFile: string | undefined;
+    try {
+      tailFile = (JSON.parse(tail) as { file: string }).file;
+    } catch {
+      tailFile = undefined;
+    }
+    if (typeof tailFile === 'string') {
+      found.add(tailFile);
+      appendFileSync(resultsPath, '\n');
+    } else {
+      truncateSync(resultsPath, buffer.lastIndexOf(0x0a) + 1);
+      console.error(`dropped an incomplete last record (${Buffer.byteLength(tail)} bytes) from ${resultsPath}`);
+    }
+  }
+  return found;
 }
+
+const outPath = resolve(options.out);
+// Before any worker starts: appendFileSync does not create the folder, and the first result would be the first to fail.
+mkdirSync(dirname(outPath), { recursive: true });
+const done = loadDone(outPath);
 let queue = listFiles(directory).filter(file => !done.has(file));
-if (options.limit) {
-  queue = queue.slice(0, Number(options.limit));
+if (limit !== undefined) {
+  queue = queue.slice(0, limit);
 }
 const total = queue.length;
-const jobs = Number(options.jobs);
-const timeoutMs = Number(options.timeout) * 1000;
+const timeoutMs = timeoutSeconds * 1000;
 const workerPath = resolve(__dirname, 'worker.ts');
-console.log(`${done.size} already done, ${total} to run, ${jobs} at a time, ${options.timeout}s timeout -> ${outPath}`);
+console.log(`${done.size} already done, ${total} to run, ${jobs} at a time, ${timeoutSeconds}s timeout -> ${outPath}`);
 
 let finished = 0;
 const tally: Record<string, number> = {};
@@ -101,7 +150,7 @@ function runOne(file: string): Promise<void> {
     let settled = false;
     let stderr = '';
     const child = fork(workerPath, [file], {
-      execArgv: ['--import', 'tsx', `--max-old-space-size=${options.heap}`],
+      execArgv: ['--import', 'tsx', `--max-old-space-size=${heapMb}`],
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     });
     child.stderr?.on('data', (chunk: Buffer) => {

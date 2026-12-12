@@ -162,3 +162,12 @@ describe('formatRange', () => {
     expect(() => formatRange(0, 0, 1_048_576, 0)).toThrow();
   });
 });
+
+describe('columnLetters: arguments that are not column numbers', () => {
+  it('refuses a property name rather than returning what the cache array inherits', () => {
+    for (const key of ['length', 'map', '__proto__', 'constructor', '0', 1.5, -1, Number.NaN, null, undefined]) {
+      expect(() => columnLetters(key as unknown as number), String(key)).toThrow(expect.objectContaining({ code: 'ROW_OUT_OF_RANGE' }));
+    }
+    expect(columnLetters(0)).toBe('A');
+  });
+});

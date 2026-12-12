@@ -707,6 +707,39 @@ describe('sheet.rows: array mode', () => {
     }
   });
 
+  it('stops parsing the shared-string table once the signal fires', async () => {
+    const items = Array.from({ length: 20_000 }, (_, index) => `text ${index}`);
+    const bytes = await zip(
+      packageParts({
+        'xl/sharedStrings.xml': sharedStrings(...items),
+        'xl/worksheets/sheet1.xml': sheetXml('<row r="1"><c r="A1" t="s"><v>0</v></c></row>'),
+      }),
+    );
+    const controller = new AbortController();
+    const inner = sourceFrom(bytes);
+    let readsAfterAbort = 0;
+    // The signal fires on the first read a sheet makes, so the table is still to be inflated and parsed.
+    let armed = false;
+    const source: RandomAccessSource = {
+      size: inner.size,
+      read(offset: number, length: number) {
+        if (armed) {
+          controller.abort();
+          readsAfterAbort++;
+        }
+        return inner.read(offset, length);
+      },
+    };
+    const workbook = await openWorkbook(source, { signal: controller.signal });
+    try {
+      armed = true;
+      expect((await caught(() => collect(workbook.sheet(0).rows()))).code).toBe('ABORTED');
+      expect(readsAfterAbort).toBeGreaterThan(0);
+    } finally {
+      await workbook.close();
+    }
+  });
+
   it('stops on an aborted signal, at open and while streaming', async () => {
     const bytes = await sheetOnlyBytes(SHEET);
     const before = new AbortController();
@@ -1341,12 +1374,12 @@ describe('openWorkbook: part names that differ in case', () => {
     }
   });
 
-  it('EC-PART-NAME-CASE: entries that differ only in case are not duplicates, and the exact name wins', async () => {
+  it('EC-ZIP-DUPLICATE-ENTRIES: entries that differ only in case are one part twice, and the file is refused', async () => {
     const bytes = await workbookBytes({
       'xl/worksheets/sheet1.xml': sheetXml(row(1, ['exact'])),
       'xl/worksheets/Sheet1.xml': sheetXml(row(1, ['other case'])),
     });
-    expect(await readRows(bytes)).toEqual([['exact']]);
+    expect((await caught(() => openWorkbook(bytes))).code).toBe('ZIP_DUPLICATE_ENTRY');
   });
 });
 
@@ -1648,5 +1681,63 @@ describe('sheet.head', () => {
     } finally {
       await workbook.close();
     }
+  });
+});
+
+describe('openWorkbook: which part is the workbook', () => {
+  const HIDDEN = workbookXml([{ name: 'Planted' }]);
+
+  it('EC-REL-TYPE-FOREIGN-NAMESPACE: a custom relationship that ends like officeDocument does not choose the workbook', async () => {
+    const rootRels =
+      `${XML}<Relationships xmlns="${NS_PACKAGE_RELS}">` +
+      '<Relationship Id="rId0" Type="urn:attacker/relationships/officeDocument" Target="xl/hidden.xml"/>' +
+      `<Relationship Id="rId1" Type="${NS_R}/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
+    const workbook = await openWorkbook(await zip(packageParts({ '_rels/.rels': rootRels, 'xl/hidden.xml': HIDDEN })));
+    expect(workbook.sheets.map(sheet => sheet.name)).toEqual(['Data']);
+    await workbook.close();
+  });
+
+  it('EC-REL-TYPE-FOREIGN-NAMESPACE: nor the styles or shared-string part', async () => {
+    const dateStyles = STYLES.replace('numFmtId="0"', 'numFmtId="14"');
+    const rels =
+      `${XML}<Relationships xmlns="${NS_PACKAGE_RELS}">` +
+      '<Relationship Id="rId8" Type="urn:x/relationships/styles" Target="planted-styles.xml"/>' +
+      '<Relationship Id="rId9" Type="urn:x/relationships/sharedStrings" Target="planted-strings.xml"/>' +
+      `<Relationship Id="rId1" Type="${NS_R}/worksheet" Target="worksheets/sheet1.xml"/>` +
+      `<Relationship Id="rId2" Type="${NS_R}/styles" Target="styles.xml"/>` +
+      `<Relationship Id="rId3" Type="${NS_R}/sharedStrings" Target="sharedStrings.xml"/></Relationships>`;
+    const bytes = await zip(
+      packageParts({
+        'xl/_rels/workbook.xml.rels': rels,
+        'xl/planted-styles.xml': dateStyles,
+        'xl/planted-strings.xml': sharedStrings('Planted'),
+        'xl/worksheets/sheet1.xml': sheetXml('<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>45000</v></c></row>'),
+      }),
+    );
+    expect(await readRows(bytes)).toEqual([['Name', 45000]]);
+  });
+
+  it('rejects a Word document whose content-type override spells the part name in another case', async () => {
+    const word = `${XML}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>`;
+    const types = contentTypes({
+      '/xl/workbook.xml': 'application/xml',
+      '/Word/Document.xml': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml',
+    });
+    const bytes = await zip({
+      '[Content_Types].xml': types,
+      '_rels/.rels': relationships({ id: 'rId1', type: 'officeDocument', target: 'word/document.xml' }),
+      'word/document.xml': word,
+    });
+    expect(await caught(() => openWorkbook(bytes))).toMatchObject({ code: 'NOT_XLSX', detail: { format: 'docx' } });
+  });
+
+  it('rejects a main part that is not a workbook even when no content type gives it away', async () => {
+    const word = `${XML}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>`;
+    const bytes = await zip({
+      '[Content_Types].xml': contentTypes({ '/xl/workbook.xml': 'application/xml' }),
+      '_rels/.rels': relationships({ id: 'rId1', type: 'officeDocument', target: 'word/document.xml' }),
+      'word/document.xml': word,
+    });
+    expect(await caught(() => openWorkbook(bytes))).toMatchObject({ code: 'NOT_XLSX', detail: { root: 'document' } });
   });
 });

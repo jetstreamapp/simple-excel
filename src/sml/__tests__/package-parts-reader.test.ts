@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { allFixtures, readFixture, readExpected, type Fixture } from '../../../test/helpers/fixtures';
+import { MAX_NAMESPACE_BINDINGS } from '../../xml/namespace-scope';
 import { sourceFrom } from '../../zip/source';
 import { ZipReader } from '../../zip/zip-reader';
 import { DEFAULT_MAX_PACKAGE_ENTRIES, parseContentTypes, parseRels, parseWorkbook, relTypeIs, type Relationship } from '../package-parts';
@@ -114,6 +115,13 @@ describe('relTypeIs', () => {
     expect(relTypeIs(`${STRICT_RELS_NS}/officeDocument`, 'officeDocument')).toBe(true);
     expect(relTypeIs(`${RELS_NS}/worksheet`, 'officeDocument')).toBe(false);
     expect(relTypeIs('http://customschemas.google.com/relationships/workbookmetadata', 'worksheet')).toBe(false);
+  });
+
+  it('EC-REL-TYPE-FOREIGN-NAMESPACE: the same suffix in any other namespace is a custom relationship', () => {
+    expect(relTypeIs('urn:attacker/relationships/officeDocument', 'officeDocument')).toBe(false);
+    expect(relTypeIs(`${RELS_NS}/extra/officeDocument`, 'officeDocument')).toBe(false);
+    expect(relTypeIs(`x${RELS_NS}/styles`, 'styles')).toBe(false);
+    expect(relTypeIs(`${RELS_NS}/OfficeDocument`, 'officeDocument')).toBe(false);
   });
 });
 
@@ -250,7 +258,8 @@ describe('EC-PACKAGE-ELEMENT-FLOOD: element counts are capped at maxEntries', ()
       expect.objectContaining(limitExceeded),
     );
     const outside = '<customWorkbookViews>' + '<sheet/>'.repeat(10) + '</customWorkbookViews>';
-    expect(parseWorkbook(workbookWith('<sheet name="A"/>') + outside, 1).sheets).toHaveLength(1);
+    const xml = workbookWith('<sheet name="A"/>').replace('</workbook>', `${outside}</workbook>`);
+    expect(parseWorkbook(xml, 1).sheets).toHaveLength(1);
   });
 
   it('EC-PACKAGE-ELEMENT-FLOOD: parseRels refuses more relationships than maxEntries', () => {
@@ -393,5 +402,131 @@ describe('every corpus package parses', () => {
       expect(zip.has(target ?? ''), `${sheet.name} -> ${target}`).toBe(true);
     }
     await zip.close();
+  });
+});
+
+describe("EC-FOREIGN-NAMESPACE-ELEMENTS: only the workbook's own elements are read", () => {
+  const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+  const real = '<sheets><sheet name="Real" sheetId="1" r:id="rId1"/></sheets>';
+
+  it('ignores sheets and workbookPr inside an extLst payload', () => {
+    const extension =
+      '<extLst><ext uri="{x}" xmlns:e="urn:evil"><e:workbookPr date1904="1"/>' +
+      '<e:sheets><e:sheet name="Hidden" sheetId="9" r:id="rId9"/></e:sheets>' +
+      '<sheets><sheet name="Nested" sheetId="8" r:id="rId8"/></sheets></ext></extLst>';
+    const parsed = parseWorkbook(`<workbook xmlns="${NS}" xmlns:r="r">${real}${extension}</workbook>`);
+    expect(parsed.sheets.map(sheet => sheet.name)).toEqual(['Real']);
+    expect(parsed.date1904).toBe(false);
+  });
+
+  it("ignores an ignorable namespace's elements directly under the root, before or after the real ones", () => {
+    const foreign =
+      '<e:workbookPr date1904="1"/><e:sheets><e:sheet name="Hidden" sheetId="9"/><sheet name="Mixed" sheetId="7"/></e:sheets>';
+    const root = `<workbook xmlns="${NS}" xmlns:r="r" xmlns:mc="${MC}" xmlns:e="urn:evil" mc:Ignorable="e">`;
+    for (const body of [`${foreign}${real}`, `${real}${foreign}`]) {
+      const parsed = parseWorkbook(`${root}${body}</workbook>`);
+      expect(parsed.sheets.map(sheet => sheet.name)).toEqual(['Real']);
+      expect(parsed.date1904).toBe(false);
+    }
+  });
+
+  it('ignores a foreign-prefixed sheet inside the real list', () => {
+    const xml = `<workbook xmlns="${NS}" xmlns:e="urn:evil"><sheets><e:sheet name="Hidden"/><sheet name="Real"/></sheets></workbook>`;
+    expect(parseWorkbook(xml).sheets.map(sheet => sheet.name)).toEqual(['Real']);
+  });
+
+  it('EC-STRICT-NAMESPACES: reads a workbook whose own elements all carry a prefix', () => {
+    const xml = `<x:workbook xmlns:x="${NS}" xmlns:r="r"><x:workbookPr date1904="1"/><x:sheets><x:sheet name="A" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>`;
+    const parsed = parseWorkbook(xml);
+    expect(parsed.sheets).toEqual([{ name: 'A', sheetId: 1, relId: 'rId1', state: 'visible' }]);
+    expect(parsed.date1904).toBe(true);
+  });
+
+  it('refuses a main part whose root is not a workbook', () => {
+    const word = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>';
+    expect(() => parseWorkbook(word)).toThrow(expect.objectContaining({ code: 'NOT_XLSX', detail: { format: 'zip', root: 'document' } }));
+  });
+});
+
+describe('EC-NAMESPACE-DECLARATION-FLOOD: workbook part', () => {
+  const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const declarations = (count: number): string => Array.from({ length: count }, (_, index) => ` xmlns:p${index}=""`).join('');
+  const refused = expect.objectContaining({ code: 'LIMIT_EXCEEDED', detail: { maxNamespaceBindings: MAX_NAMESPACE_BINDINGS } });
+
+  it('refuses a root that declares more namespaces than the scope holds', () => {
+    expect(() => parseWorkbook(`<workbook xmlns="${NS}"${declarations(MAX_NAMESPACE_BINDINGS)}><sheets/></workbook>`)).toThrow(refused);
+  });
+
+  it('counts the declarations of every open element, not of one tag', () => {
+    const nested = `<a${declarations(100)}><b${declarations(100)}><c${declarations(100)}/></b></a>`;
+    expect(() => parseWorkbook(`<workbook xmlns="${NS}">${nested}</workbook>`)).toThrow(refused);
+  });
+
+  it('reads a part at the limit, and any number of siblings that each declare one', () => {
+    const siblings = '<x xmlns:q=""/>'.repeat(50_000);
+    const xml =
+      `<workbook xmlns="${NS}"${declarations(MAX_NAMESPACE_BINDINGS - 2)}>${siblings}` +
+      '<sheets><sheet name="Real" sheetId="1"/></sheets></workbook>';
+    expect(parseWorkbook(xml).sheets.map(sheet => sheet.name)).toEqual(['Real']);
+  });
+
+  it('lets an inner declaration shadow an outer one and restores it afterwards', () => {
+    const xml =
+      `<workbook xmlns="${NS}"><extLst xmlns="urn:other"><sheets><sheet name="Shadowed"/></sheets></extLst>` +
+      '<sheets><sheet name="Real" sheetId="1"/></sheets></workbook>';
+    expect(parseWorkbook(xml).sheets.map(sheet => sheet.name)).toEqual(['Real']);
+  });
+});
+
+describe('EC-PART-NAME-CASE: content types', () => {
+  it('finds an override whose part name is spelled in another case, the exact spelling first', () => {
+    const types = parseContentTypes(
+      '<Types><Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/XL/Workbook.xml" ContentType="main"/><Override PartName="/xl/a.xml" ContentType="exact"/>' +
+        '<Override PartName="/xl/A.xml" ContentType="other"/></Types>',
+    );
+    expect(types.typeOf('xl/workbook.xml')).toBe('main');
+    expect(types.typeOf('/xl/WORKBOOK.XML')).toBe('main');
+    expect(types.typeOf('xl/a.xml')).toBe('exact');
+    expect(types.typeOf('xl/A.xml')).toBe('other');
+    expect(types.typeOf('xl/b.xml')).toBe('application/xml');
+  });
+});
+
+describe('EC-FOREIGN-NAMESPACE-ELEMENTS: namespaces, not prefixes, decide', () => {
+  const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const real = '<sheets><sheet name="Real" sheetId="1" r:id="rId1"/></sheets>';
+
+  it('ignores an unprefixed element that redeclares the default namespace', () => {
+    const planted =
+      '<workbookPr xmlns="urn:evil" date1904="1"/><sheets xmlns="urn:evil"><sheet name="Evil" sheetId="9" r:id="rId9"/></sheets>';
+    for (const body of [`${planted}${real}`, `${real}${planted}`]) {
+      const parsed = parseWorkbook(`<workbook xmlns="${NS}" xmlns:r="r">${body}</workbook>`);
+      expect(parsed.sheets.map(sheet => sheet.name)).toEqual(['Real']);
+      expect(parsed.date1904).toBe(false);
+    }
+    const inList = `<workbook xmlns="${NS}"><sheets><sheet xmlns="urn:evil" name="Evil"/><sheet name="Real"/></sheets></workbook>`;
+    expect(parseWorkbook(inList).sheets.map(sheet => sheet.name)).toEqual(['Real']);
+  });
+
+  it('reads children in the root namespace whatever prefix spells it', () => {
+    const mixed = [
+      `<x:workbook xmlns:x="${NS}" xmlns="${NS}" xmlns:r="r"><workbookPr date1904="1"/>${real}</x:workbook>`,
+      `<workbook xmlns="${NS}" xmlns:x="${NS}" xmlns:r="r"><x:workbookPr date1904="1"/><x:sheets><sheet name="Real" sheetId="1" r:id="rId1"/></x:sheets></workbook>`,
+      `<x:workbook xmlns:x="${NS}" xmlns:r="r"><y:workbookPr xmlns:y="${NS}" date1904="1"/><sheets xmlns="${NS}"><sheet name="Real" sheetId="1" r:id="rId1"/></sheets></x:workbook>`,
+    ];
+    for (const xml of mixed) {
+      const parsed = parseWorkbook(xml);
+      expect(
+        parsed.sheets.map(sheet => sheet.name),
+        xml,
+      ).toEqual(['Real']);
+      expect(parsed.date1904, xml).toBe(true);
+    }
+  });
+
+  it('reads a workbook that declares no namespace at all', () => {
+    expect(parseWorkbook('<workbook><sheets><sheet name="Bare"/></sheets></workbook>').sheets.map(sheet => sheet.name)).toEqual(['Bare']);
   });
 });

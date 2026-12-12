@@ -1,5 +1,6 @@
 import { createInflater } from '../compress/inflater';
 import { XlsxError } from '../errors';
+import { asciiLowerCase } from '../internal/ascii-case';
 import { isStringLengthError } from '../internal/string-length';
 import type { RandomAccessSource } from '../types';
 import { crc32, CRC32_INITIAL } from './crc32';
@@ -53,6 +54,13 @@ const DECLARED_SIZE_SLACK_BYTES = 4096;
 /** `read()` trusts a declared size this far for its one up-front allocation; a hostile claim costs no more. */
 const MAX_PREALLOCATED_BYTES = 16 * 1024 * 1024;
 /**
+ * What the central directory may declare, per entry and on top: it is read whole, and its size is only a claim in
+ * the end record (EC-ZIP-DIRECTORY-PADDING). A record is 46 bytes plus the part name and a few dozen bytes of extra
+ * fields, a few hundred bytes in all, so 4 KiB each is far more than any writer uses.
+ */
+const MAX_CENTRAL_RECORD_BYTES = 4096;
+const CENTRAL_DIRECTORY_SLACK_BYTES = 64 * 1024;
+/**
  * Default cap on a part read whole (`read`, `readText`): the reader's `limits.maxPartBytes`. Package parts are KB to
  * a few MB; the per-entry `maxInflatedBytes` (1 GiB) is sized for streamed worksheets, and a whole read of that much
  * is what exhausts memory (EC-PART-SIZE-PADDING).
@@ -78,43 +86,6 @@ function normalizeEntryName(name: string): string {
     normalized = normalized.slice(start);
   }
   return normalized;
-}
-
-/**
- * OPC part names compare ASCII case-insensitively (ECMA-376 Part 2, 6.2.2.3), so `xl/SharedStrings.xml` answers to a
- * relationship that says `sharedStrings.xml`. Only A-Z fold: a Unicode-aware `toLowerCase` would equate names the
- * standard keeps apart.
- */
-function asciiLowerCase(name: string): string {
-  let index = 0;
-  while (index < name.length) {
-    const code = name.charCodeAt(index);
-    if (code >= 0x41 && code <= 0x5a) {
-      break;
-    }
-    index++;
-  }
-  if (index === name.length) {
-    return name;
-  }
-  let lowered = name.slice(0, index);
-  for (; index < name.length; index++) {
-    const code = name.charCodeAt(index);
-    lowered += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 0x20) : name.charAt(index);
-  }
-  return lowered;
-}
-
-/** First entry wins for each folded name; the exact name, which `entries` keys by, is always tried first. */
-function foldedIndex(entries: ReadonlyMap<string, ZipEntry>): ReadonlyMap<string, ZipEntry> {
-  const index = new Map<string, ZipEntry>();
-  for (const [name, entry] of entries) {
-    const folded = asciiLowerCase(name);
-    if (!index.has(folded)) {
-      index.set(folded, entry);
-    }
-  }
-  return index;
 }
 
 function partTooLarge(part: string, size: number, maxPartBytes: number, declared: boolean): XlsxError {
@@ -247,11 +218,11 @@ export class ZipReader {
   private readonly entriesByFoldedName: ReadonlyMap<string, ZipEntry>;
   private closed = false;
 
-  private constructor(source: RandomAccessSource, limits: ZipReaderLimits, entries: ReadonlyMap<string, ZipEntry>) {
+  private constructor(source: RandomAccessSource, limits: ZipReaderLimits, directory: CentralDirectory) {
     this.source = source;
     this.limits = limits;
-    this.entries = entries;
-    this.entriesByFoldedName = foldedIndex(entries);
+    this.entries = directory.entries;
+    this.entriesByFoldedName = directory.entriesByFoldedName;
   }
 
   static async open(source: RandomAccessSource, limits: ZipReaderLimits): Promise<ZipReader> {
@@ -268,6 +239,14 @@ export class ZipReader {
     }
     if (location.offset + location.size > source.size) {
       throw truncated('the central directory runs past the end of the file');
+    }
+    const maxDirectoryBytes = CENTRAL_DIRECTORY_SLACK_BYTES + location.entryCount * MAX_CENTRAL_RECORD_BYTES;
+    if (location.size > maxDirectoryBytes) {
+      throw new XlsxError(
+        'LIMIT_EXCEEDED',
+        `This file's zip directory declares ${location.size} bytes for ${location.entryCount} parts, more than the ${maxDirectoryBytes} bytes that many parts can need, so it was not read.`,
+        { directorySize: location.size, entryCount: location.entryCount, maxDirectoryBytes },
+      );
     }
     const centralDirectory = await readExactFrom(source, location.offset, location.size);
     return new ZipReader(source, limits, parseCentralDirectory(centralDirectory, location.entryCount));
@@ -570,9 +549,18 @@ async function readZip64Location(source: RandomAccessSource, eocdOffset: number)
   };
 }
 
-function parseCentralDirectory(bytes: Uint8Array, entryCount: number): ReadonlyMap<string, ZipEntry> {
+interface CentralDirectory {
+  /** By exact (normalized) name. */
+  readonly entries: ReadonlyMap<string, ZipEntry>;
+  /** By ASCII-lower-cased name; one entry each, since names that differ only by case are refused. */
+  readonly entriesByFoldedName: ReadonlyMap<string, ZipEntry>;
+}
+
+function parseCentralDirectory(bytes: Uint8Array, entryCount: number): CentralDirectory {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const entries = new Map<string, ZipEntry>();
+  /** Part names compare without ASCII case, so two that differ only by case are one part twice (primer 2.1, 11). */
+  const entriesByFoldedName = new Map<string, ZipEntry>();
   let cursor = 0;
 
   for (let index = 0; index < entryCount; index++) {
@@ -622,16 +610,26 @@ function parseCentralDirectory(bytes: Uint8Array, entryCount: number): ReadonlyM
     if (entries.has(name)) {
       throw new XlsxError('ZIP_DUPLICATE_ENTRY', `This file contains two parts named ${name}, which is not valid.`, { part: name });
     }
-    entries.set(name, {
+    const foldedName = asciiLowerCase(name);
+    if (entriesByFoldedName.has(foldedName)) {
+      throw new XlsxError(
+        'ZIP_DUPLICATE_ENTRY',
+        `This file contains two parts named ${name} that differ only by letter case, which is not valid.`,
+        { part: name },
+      );
+    }
+    const entry: ZipEntry = {
       name,
       method: method === METHOD_DEFLATE ? 'deflate' : 'store',
       compressedSize: zip64.compressedSize,
       uncompressedSize: zip64.uncompressedSize,
       crc32: crc,
       localHeaderOffset: zip64.localHeaderOffset,
-    });
+    };
+    entries.set(name, entry);
+    entriesByFoldedName.set(foldedName, entry);
   }
-  return entries;
+  return { entries, entriesByFoldedName };
 }
 
 interface Zip64Sizes {

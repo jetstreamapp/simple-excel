@@ -174,6 +174,14 @@ function elementName(text: string, start: number, end: number): string {
   return internedName(text, localStart, end) ?? text.slice(localStart, end);
 }
 
+/** XML 1.0 production [2] `Char`: the code points a document, and so a character reference, may hold. */
+function isXmlChar(codePoint: number): boolean {
+  if (codePoint < 0x20) {
+    return codePoint === CHAR_TAB || codePoint === CHAR_LINE_FEED || codePoint === CHAR_CARRIAGE_RETURN;
+  }
+  return codePoint <= 0xd7ff || (codePoint >= 0xe000 && codePoint <= 0xfffd) || (codePoint >= 0x10000 && codePoint <= 0x10ffff);
+}
+
 /** The text a character reference between `&` and `;` stands for, or undefined when it is not one we decode. */
 function decodeCharacterReference(text: string, start: number, end: number): string | undefined {
   const isHex = text.charCodeAt(start + 1) === CHAR_LOWERCASE_X;
@@ -199,8 +207,10 @@ function decodeCharacterReference(text: string, start: number, end: number): str
       return undefined;
     }
   }
-  // Code points that cannot appear in XML (NUL, lone surrogates) stay literal rather than poisoning a cell value.
-  if (value === 0 || (value >= 0xd800 && value <= 0xdfff)) {
+  // Code points outside XML 1.0's `Char` (NUL and the other C0 controls bar tab, LF and CR, lone surrogates, U+FFFE
+  // and U+FFFF) cannot be written as a reference either (primer 4.5): they stay literal rather than poisoning a cell
+  // value. A control character a writer meant is spelled `_xHHHH_` (EC-XML-CONTROL-CHARS).
+  if (!isXmlChar(value)) {
     return undefined;
   }
   return String.fromCodePoint(value);
@@ -315,6 +325,12 @@ export class XmlTokenizer {
   /** Name and value bounds of the running tag's attributes, four entries each; grown only by a very wide tag. */
   private attributeSpans = new Int32Array(SPAN_WIDTH * INITIAL_ATTRIBUTE_CAPACITY);
   private attributeCount = 0;
+  /** Name and value bounds of the running tag's `xmlns` declarations, four entries each; almost always none. */
+  private namespaceSpans = new Int32Array(SPAN_WIDTH * 4);
+  private namespaceCount = 0;
+  /** Bounds of the running tag's qualified name in `attributeSource`. */
+  private tagNameStart = 0;
+  private tagNameEnd = 0;
 
   constructor(handler: XmlTokenizerHandler, limits?: XmlTokenizerLimits) {
     this.handler = handler;
@@ -459,12 +475,46 @@ export class XmlTokenizer {
   }
 
   /**
+   * The namespace prefix of the element whose `start` callback is running (`x` for `<x:c>`), `''` when it has none.
+   * Names arrive with the prefix stripped; `NamespaceScope` resolves this to the namespace the element is in, which is
+   * how a handler tells a part's own elements from the same local name in another namespace.
+   */
+  prefix(): string {
+    const localStart = localNameStart(this.attributeSource, this.tagNameStart, this.tagNameEnd);
+    return localStart === this.tagNameStart ? '' : this.attributeSource.slice(this.tagNameStart, localStart - 1);
+  }
+
+  /** How many namespaces the element whose `start` callback is running declares (`xmlns`, `xmlns:p`). */
+  get namespaceDeclarationCount(): number {
+    return this.namespaceCount;
+  }
+
+  /**
+   * Add the running element's namespace declarations to `bindings`, prefix to URI; the default namespace's prefix
+   * is `''`. `attr` never returns these: they declare no data.
+   */
+  readNamespaceDeclarations(bindings: Map<string, string>): void {
+    const source = this.attributeSource;
+    const spans = this.namespaceSpans;
+    const recorded = this.namespaceCount * SPAN_WIDTH;
+    for (let index = 0; index < recorded; index += SPAN_WIDTH) {
+      const nameStart = spans[index] as number;
+      const nameEnd = spans[index + 1] as number;
+      // `xmlns` is five characters; a prefixed declaration continues with `:prefix`.
+      const prefix = nameEnd - nameStart > 5 ? source.slice(nameStart + 6, nameEnd) : '';
+      const value = source.slice(spans[index + 2] as number, spans[index + 3] as number);
+      bindings.set(prefix, value.indexOf('&') < 0 ? value : decodeEntities(value));
+    }
+  }
+
+  /**
    * Record the name and value bounds of every attribute in `[start, end)`, skipping namespace declarations, which
    * declare no data (and whose prefix would otherwise turn `xmlns:r` into an attribute named `r`). Parsing stops at
    * the first thing that is not `name="value"`, so a malformed tail simply has no attributes.
    */
   private parseAttributes(source: string, start: number, end: number): void {
     this.attributeCount = 0;
+    this.namespaceCount = 0;
     let index = start;
     while (index < end) {
       while (index < end && isWhitespaceCode(source.charCodeAt(index))) {
@@ -500,10 +550,25 @@ export class XmlTokenizer {
       }
       index = valueEnd + 1;
       if (isNamespaceDeclaration(source, nameStart, nameEnd)) {
+        this.recordNamespace(nameStart, nameEnd, valueStart, valueEnd);
         continue;
       }
       this.recordAttribute(nameStart, nameEnd, valueStart, valueEnd);
     }
+  }
+
+  private recordNamespace(nameStart: number, nameEnd: number, valueStart: number, valueEnd: number): void {
+    const offset = this.namespaceCount * SPAN_WIDTH;
+    if (offset === this.namespaceSpans.length) {
+      const grown = new Int32Array(this.namespaceSpans.length * 2);
+      grown.set(this.namespaceSpans);
+      this.namespaceSpans = grown;
+    }
+    this.namespaceSpans[offset] = nameStart;
+    this.namespaceSpans[offset + 1] = nameEnd;
+    this.namespaceSpans[offset + 2] = valueStart;
+    this.namespaceSpans[offset + 3] = valueEnd;
+    this.namespaceCount++;
   }
 
   private recordAttribute(nameStart: number, nameEnd: number, valueStart: number, valueEnd: number): void {
@@ -687,11 +752,15 @@ export class XmlTokenizer {
     }
 
     this.attributeSource = buffer;
+    this.tagNameStart = nameStart;
+    this.tagNameEnd = nameEnd;
     this.parseAttributes(buffer, nameEnd, contentEnd);
     this.handler.start(name);
     // Attributes are only readable during the callback, and holding the chunk here would pin it in memory.
     this.attributeSource = '';
     this.attributeCount = 0;
+    this.namespaceCount = 0;
+    this.tagNameEnd = this.tagNameStart;
 
     if (selfClosing) {
       this.openElements.pop();

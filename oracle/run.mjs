@@ -57,16 +57,46 @@ const { values: options } = parseArgs({
   },
 });
 
+/** A typo in a selector must stop the run: an empty run that exits 0 reads like a passed gate. */
+function failSelection(message) {
+  console.error(`oracle: ${message}`);
+  process.exit(2);
+}
+
 const manifest = JSON.parse(readFileSync(join(FIXTURES, 'manifest.json'), 'utf8'));
 let fixtures = manifest.fixtures.filter(fixture => !fixture.generated || existsSync(join(FIXTURES, fixture.path)));
 if (options.fixtures) {
-  const wanted = new Set(options.fixtures.split(','));
+  const wanted = new Set(options.fixtures.split(',').filter(Boolean));
+  const knownIds = new Set(manifest.fixtures.map(fixture => fixture.id));
+  const unknownIds = [...wanted].filter(id => !knownIds.has(id));
+  if (unknownIds.length > 0) {
+    failSelection(`unknown fixture id(s) in --fixtures: ${unknownIds.join(', ')} (ids are listed in fixtures/manifest.json)`);
+  }
   fixtures = fixtures.filter(fixture => wanted.has(fixture.id));
+  const missingIds = [...wanted].filter(id => !fixtures.some(fixture => fixture.id === id));
+  if (missingIds.length > 0) {
+    console.error(`oracle: skipping generated fixture(s) that are not on disk: ${missingIds.join(', ')}`);
+  }
 }
 if (options.tag) {
+  if (!manifest.fixtures.some(fixture => fixture.tags.includes(options.tag))) {
+    failSelection(`unknown --tag ${JSON.stringify(options.tag)}: no fixture in fixtures/manifest.json carries it`);
+  }
   fixtures = fixtures.filter(fixture => fixture.tags.includes(options.tag));
 }
-const readers = options.readers.split(',').filter(reader => ALL_READERS.includes(reader));
+const requestedReaders = options.readers.split(',').filter(Boolean);
+const unknownReaders = requestedReaders.filter(reader => !ALL_READERS.includes(reader));
+if (unknownReaders.length > 0) {
+  failSelection(`unknown reader(s) in --readers: ${unknownReaders.join(', ')} (known: ${ALL_READERS.join(', ')})`);
+}
+const readers = requestedReaders;
+if (readers.length === 0) {
+  failSelection('--readers selected no readers');
+}
+if (fixtures.length === 0) {
+  failSelection('the selection matched no fixtures (check --fixtures / --tag, and that generated fixtures exist on disk)');
+}
+console.log(`oracle: ${fixtures.length} fixture(s) x ${readers.length} reader(s): ${readers.join(', ')}`);
 
 const date = new Date().toISOString().slice(0, 10);
 const outDir = join(HERE, 'results', `${date}-${options.label}`);
@@ -111,6 +141,29 @@ function dumpCommand(reader, file, dumpPath, fixture) {
     default:
       throw new Error(`no dump command for ${reader}`);
   }
+}
+
+/**
+ * Diffs a dump against the expected dump and returns the fresh report. The report path is deterministic per
+ * (date, label), so the previous run's report is removed first, and diff.mjs must have exited 0 (equal) or 1
+ * (differences) - anything else means it did not finish, and whatever is at `reportPath` is not this run's.
+ */
+function runDiff(expectedPath, dumpPath, reportPath, policies) {
+  rmSync(reportPath, { force: true });
+  const diff = run('node', [
+    join(HERE, 'diff.mjs'),
+    expectedPath,
+    dumpPath,
+    '--out',
+    reportPath,
+    '--quiet',
+    ...policies.flatMap(policy => ['--policy', policy]),
+  ]);
+  if ((diff.status !== 0 && diff.status !== 1) || !existsSync(reportPath)) {
+    const reason = diff.signal ? `killed by ${diff.signal} (timeout?)` : `exit ${diff.status}`;
+    throw new Error(`diff.mjs produced no report (${reason}): ${summarizeError(diff.stderr || diff.stdout)}`);
+  }
+  return { diff, report: JSON.parse(readFileSync(reportPath, 'utf8')) };
 }
 
 /** A hostile fixture is only PASSed by a reader that names the classified code the manifest asks for. */
@@ -187,6 +240,7 @@ for (const fixture of fixtures) {
         record.error = verdict?.error ?? (excel.status !== 0 && !verdict ? summarizeError(excel.stderr) : undefined);
       } else if (reader === 'libreoffice') {
         const loOut = join(scratch, `${fixture.id}.libreoffice`);
+        rmSync(loOut, { recursive: true, force: true }); // a same-day rerun must never see the previous conversion
         mkdirSync(loOut, { recursive: true });
         const convert = run(
           options.soffice,
@@ -223,19 +277,11 @@ for (const fixture of fixtures) {
               .replace(/\.[^.]+$/, '.xlsx'),
           );
           const dumpPath = join(scratch, `${fixture.id}.libreoffice-resave.sheetjs.json`);
+          rmSync(dumpPath, { force: true });
           const dumped = run('node', [join(HERE, 'sheetjs/read-dump.mjs'), resaved, '--out', dumpPath]);
           if (dumped.status === 0) {
             const reportPath = join(scratch, `${fixture.id}.libreoffice-resave.diff.json`);
-            run('node', [
-              join(HERE, 'diff.mjs'),
-              expectedPath,
-              dumpPath,
-              '--out',
-              reportPath,
-              '--quiet',
-              ...policies.flatMap(policy => ['--policy', policy]),
-            ]);
-            const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+            const { report } = runDiff(expectedPath, dumpPath, reportPath, policies);
             record.resaveDiff = { matches: report.totals.matches, cells: report.totals.cells, byCategory: report.byCategory };
           }
         }
@@ -277,16 +323,7 @@ for (const fixture of fixtures) {
             record.sheets = dump.sheets.map(sheet => ({ name: sheet.name, rows: sheet.rows.length }));
           } else {
             const reportPath = join(scratch, `${fixture.id}.${reader}.diff.json`);
-            const diff = run('node', [
-              join(HERE, 'diff.mjs'),
-              expectedPath,
-              dumpPath,
-              '--out',
-              reportPath,
-              '--quiet',
-              ...policies.flatMap(policy => ['--policy', policy]),
-            ]);
-            const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+            const { diff, report } = runDiff(expectedPath, dumpPath, reportPath, policies);
             record.status = report.pass ? 'PASS' : 'DIFF';
             record.cells = report.totals.cells;
             record.matches = report.totals.matches;

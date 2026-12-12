@@ -466,9 +466,9 @@
   {
     "id": "EC-ZIP-DUPLICATE-ENTRIES",
     "family": "Security",
-    "symptom": "Two entries named xl/worksheets/sheet1.xml.",
+    "symptom": "Two entries named xl/worksheets/sheet1.xml, or two whose names differ only in ASCII case (xl/worksheets/Sheet1.xml and sheet1.xml), which OPC counts as the same part name.",
     "seenIn": "SheetJS uses the FIRST entry (3 rows); office-kit, openpyxl and calamine use the LAST (1 row).",
-    "expected": "Reject, or pick deterministically and warn.",
+    "expected": "Reject with ZIP_DUPLICATE_ENTRY, for the exact duplicate and for the case-only one (primer 2.1): which entry a reader picks would otherwise depend on the relationship target's spelling and the directory order.",
     "status": "verified (readers disagree)"
   },
   {
@@ -916,7 +916,7 @@
     "family": "Container",
     "symptom": "A part name whose case differs from the relationship target (xl/SharedStrings.xml for sharedStrings.xml).",
     "seenIn": "OPC part names are ASCII case-insensitive and SheetJS resolves them; simple-excel 0.1.1 read every string cell as '' with no error, and a case-mismatched worksheet gave NOT_XLSX.",
-    "expected": "Resolve the exact name first, then a case-insensitive match.",
+    "expected": "Resolve the exact name first, then a case-insensitive match (ASCII letters only), for zip entries and for [Content_Types].xml overrides alike. Two entries that differ only by case are refused (EC-ZIP-DUPLICATE-ENTRIES).",
     "status": "verified 2026-09-27 (readiness audit)"
   },
   {
@@ -1078,5 +1078,53 @@
     "seenIn": "simple-excel 0.1.1 left the sink open, and later calls reported a derived error (\"Cannot start the zip entry xl/styles.xml\").",
     "expected": "Abort the sink once; every later call rejects with the original error.",
     "status": "verified 2026-09-27 (readiness audit)"
+  },
+  {
+    "id": "EC-FOREIGN-NAMESPACE-ELEMENTS",
+    "family": "Security",
+    "symptom": "workbook.xml or styles.xml holds elements with a core local name in another namespace or place: <e:sheets>, <sheets xmlns=\"urn:other\">, <e:workbookPr date1904=\"1\"> or <e:numFmt numFmtId=\"0\" formatCode=\"yyyy-mm-dd\">, inside an <extLst> payload or in a namespace that mc:Ignorable lets Excel skip.",
+    "seenIn": "Hostile files only. simple-excel 0.3.0 strips prefixes and matched local names anywhere, so it listed the planted sheet, switched the date system or read plain numbers as dates, while Excel shows none of it.",
+    "expected": "Read only the part's own elements: workbookPr and sheets directly under the root, sheet directly under sheets, numFmts and cellXfs directly under styleSheet and their entries one level below, each in the root element's namespace (resolved from the xmlns declarations in scope, so the prefix that spells it does not matter).",
+    "status": "2026-12-12 (security scan; not checked against Excel)"
+  },
+  {
+    "id": "EC-NAMESPACE-DECLARATION-FLOOD",
+    "family": "Security",
+    "symptom": "workbook.xml or styles.xml declares tens of thousands of namespaces on its root (a tag may be 1 MiB) and then millions of small elements that each declare one more. A reader that copies the bindings in scope for every declaring element does work proportional to their product: hours of CPU from a part inside limits.maxPartBytes.",
+    "seenIn": "Hostile files only. Excel's own parts declare about a dozen namespaces on the root and almost none below it.",
+    "expected": "LIMIT_EXCEEDED once more than 256 namespace declarations are in scope at once, counted over every open element and before any of them is read. Bindings are kept on one shared stack, so an element costs only its own declarations and a walk of at most 256 entries.",
+    "status": "2026-12-12 (PR review; not checked against Excel)"
+  },
+  {
+    "id": "EC-REL-TYPE-FOREIGN-NAMESPACE",
+    "family": "Security",
+    "symptom": "A relationship whose type only ends like a core one (urn:x/relationships/officeDocument, .../styles, .../sharedStrings), listed ahead of the real relationship and pointing at another part.",
+    "seenIn": "Hostile files only. simple-excel 0.3.0 matched types by suffix and took the first match, so it opened the planted workbook, styles or shared-string part; Excel ignores a relationship type it does not know.",
+    "expected": "Match the type exactly, in the Transitional, Strict (EC-STRICT-NAMESPACES) or OPC package relationship namespace. Unknown types stay tolerated and are never used to locate a part.",
+    "status": "2026-12-12 (security scan; not checked against Excel)"
+  },
+  {
+    "id": "EC-ZIP-DIRECTORY-PADDING",
+    "family": "Security",
+    "symptom": "The end-of-central-directory record declares a directory of hundreds of megabytes for a handful of entries (the records followed by padding). The directory is read whole, so the claim alone decides the allocation.",
+    "seenIn": "Hostile files only; no limit applied to the directory in simple-excel 0.3.0.",
+    "expected": "LIMIT_EXCEEDED before the directory is read when it declares more than 64 KiB plus 4 KiB per entry.",
+    "status": "2026-12-12 (security scan)"
+  },
+  {
+    "id": "EC-ROW-SERIALIZED-SIZE",
+    "family": "Security",
+    "symptom": "One written row of 16,384 cells that each hold up to 32,767 characters: every value is within Excel's limits, the caller holds one string 16,384 times, and the row serializes to 536M characters (more once escaped) before the first flush.",
+    "seenIn": "simple-excel 0.3.0 with strings: 'inline' (or once the shared-string table is frozen): the process runs out of memory inside writeRow.",
+    "expected": "writeRow rejects with LIMIT_EXCEEDED once the row passes 64 Mi characters of XML, which is also the reader's default limits.maxRowChars, and the refusal is sticky like any refused row.",
+    "status": "2026-12-12 (security scan)"
+  },
+  {
+    "id": "EC-CFB-DIRECTORY-WALK",
+    "family": "Container",
+    "symptom": "A compound file (legacy .xls or an encrypted Office document) whose directory is not in the first 64 KiB, or a legacy .xls whose data happens to contain the UTF-16 text EncryptedPackage.",
+    "seenIn": "simple-excel 0.3.0 searched the first 64 KiB for the name: the first file read as LEGACY_XLS when it was encrypted, the second as ENCRYPTED when it was not.",
+    "expected": "Follow the directory chain through the FAT and report ENCRYPTED only for a stream entry named EncryptedPackage; fall back to the prefix scan when the chain cannot be followed.",
+    "status": "2026-12-12 (security scan; hostile-encrypted-password-test and hostile-biff8-xls-renamed read as before)"
   }
 ]
