@@ -2,8 +2,7 @@
 
 > Streaming, dependency-free xlsx reader and writer for browsers and Node.
 
-**Status: 0.1, published on npm.** The API may still change before 1.0; `CHANGELOG.md` records every release. The
-library is built against a committed corpus of real files and a compatibility oracle that includes Excel itself.
+`CHANGELOG.md` records every release. The library is built against a committed corpus of real files and a compatibility oracle that includes Excel itself.
 
 `@jetstreamapp/simple-excel` writes a workbook by pushing rows into a sink as they arrive, and reads one by pulling
 rows through an async iterator, so memory stays flat whether the sheet has a thousand rows or a million. There are
