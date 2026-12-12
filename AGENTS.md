@@ -81,5 +81,7 @@ and declarations for `src/`. The root package is CommonJS (the vitest config is 
 Keep `CHANGELOG.md` `[Unreleased]` accurate: its headings decide the bump (`### Breaking Changes` major,
 `### Added`/`### Deprecated` minor, `### Changed`/`### Removed`/`### Fixed`/`### Security` patch). Releases are cut
 from `main` by CI via `npm run release` (see `scripts/release.mjs`). `scripts/derive-increment.mjs`,
-`scripts/release.mjs`, `.githooks/pre-commit` and the workflows are shared verbatim with
-[soql-parser-js](https://github.com/jetstreamapp/soql-parser-js); keep the copies in sync.
+`scripts/release.mjs`, `.githooks/pre-commit` and the `release.yml` and `changelog.yml` workflows are shared
+verbatim with [soql-parser-js](https://github.com/jetstreamapp/soql-parser-js),
+[sf-formula-parser](https://github.com/jetstreamapp/sf-formula-parser) and
+[simple-xml](https://github.com/jetstreamapp/simple-xml); keep every copy in sync.
