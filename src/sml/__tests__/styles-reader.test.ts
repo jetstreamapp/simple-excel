@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { allFixtures, readFixture } from '../../../test/helpers/fixtures';
+import { MAX_NAMESPACE_BINDINGS } from '../../xml/namespace-scope';
 import { XmlTokenizer } from '../../xml/tokenizer';
 import { sourceFrom } from '../../zip/source';
 import { ZipReader } from '../../zip/zip-reader';
@@ -282,6 +283,14 @@ describe("EC-FOREIGN-NAMESPACE-ELEMENTS: only the style sheet's own tables are r
       `<x:styleSheet xmlns:x="${SPREADSHEET_NS}"><x:numFmts><x:numFmt numFmtId="164" formatCode="hh:mm"/></x:numFmts>` +
       '<x:cellXfs><x:xf numFmtId="0"/><x:xf numFmtId="164"/></x:cellXfs></x:styleSheet>';
     expect([...(await parse(xml)).isDateByXf]).toEqual([XF_NOT_DATE, XF_DATE]);
+  });
+});
+
+describe('EC-NAMESPACE-DECLARATION-FLOOD: styles part', () => {
+  it('refuses a style sheet that declares more namespaces than the scope holds', async () => {
+    const declarations = Array.from({ length: MAX_NAMESPACE_BINDINGS }, (_, index) => ` xmlns:p${index}=""`).join('');
+    const xml = `<styleSheet xmlns="${SPREADSHEET_NS}"${declarations}>${cellXfs(0)}</styleSheet>`;
+    await expect(parse(xml)).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', detail: { maxNamespaceBindings: MAX_NAMESPACE_BINDINGS } });
   });
 });
 

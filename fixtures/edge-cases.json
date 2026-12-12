@@ -1088,6 +1088,14 @@
     "status": "2026-12-12 (security scan; not checked against Excel)"
   },
   {
+    "id": "EC-NAMESPACE-DECLARATION-FLOOD",
+    "family": "Security",
+    "symptom": "workbook.xml or styles.xml declares tens of thousands of namespaces on its root (a tag may be 1 MiB) and then millions of small elements that each declare one more. A reader that copies the bindings in scope for every declaring element does work proportional to their product: hours of CPU from a part inside limits.maxPartBytes.",
+    "seenIn": "Hostile files only. Excel's own parts declare about a dozen namespaces on the root and almost none below it.",
+    "expected": "LIMIT_EXCEEDED once more than 256 namespace declarations are in scope at once, counted over every open element and before any of them is read. Bindings are kept on one shared stack, so an element costs only its own declarations and a walk of at most 256 entries.",
+    "status": "2026-12-12 (PR review; not checked against Excel)"
+  },
+  {
     "id": "EC-REL-TYPE-FOREIGN-NAMESPACE",
     "family": "Security",
     "symptom": "A relationship whose type only ends like a core one (urn:x/relationships/officeDocument, .../styles, .../sharedStrings), listed ahead of the real relationship and pointing at another part.",

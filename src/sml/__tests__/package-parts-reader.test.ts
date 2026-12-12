@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { allFixtures, readFixture, readExpected, type Fixture } from '../../../test/helpers/fixtures';
+import { MAX_NAMESPACE_BINDINGS } from '../../xml/namespace-scope';
 import { sourceFrom } from '../../zip/source';
 import { ZipReader } from '../../zip/zip-reader';
 import { DEFAULT_MAX_PACKAGE_ENTRIES, parseContentTypes, parseRels, parseWorkbook, relTypeIs, type Relationship } from '../package-parts';
@@ -445,6 +446,36 @@ describe("EC-FOREIGN-NAMESPACE-ELEMENTS: only the workbook's own elements are re
   it('refuses a main part whose root is not a workbook', () => {
     const word = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>';
     expect(() => parseWorkbook(word)).toThrow(expect.objectContaining({ code: 'NOT_XLSX', detail: { format: 'zip', root: 'document' } }));
+  });
+});
+
+describe('EC-NAMESPACE-DECLARATION-FLOOD: workbook part', () => {
+  const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const declarations = (count: number): string => Array.from({ length: count }, (_, index) => ` xmlns:p${index}=""`).join('');
+  const refused = expect.objectContaining({ code: 'LIMIT_EXCEEDED', detail: { maxNamespaceBindings: MAX_NAMESPACE_BINDINGS } });
+
+  it('refuses a root that declares more namespaces than the scope holds', () => {
+    expect(() => parseWorkbook(`<workbook xmlns="${NS}"${declarations(MAX_NAMESPACE_BINDINGS)}><sheets/></workbook>`)).toThrow(refused);
+  });
+
+  it('counts the declarations of every open element, not of one tag', () => {
+    const nested = `<a${declarations(100)}><b${declarations(100)}><c${declarations(100)}/></b></a>`;
+    expect(() => parseWorkbook(`<workbook xmlns="${NS}">${nested}</workbook>`)).toThrow(refused);
+  });
+
+  it('reads a part at the limit, and any number of siblings that each declare one', () => {
+    const siblings = '<x xmlns:q=""/>'.repeat(50_000);
+    const xml =
+      `<workbook xmlns="${NS}"${declarations(MAX_NAMESPACE_BINDINGS - 2)}>${siblings}` +
+      '<sheets><sheet name="Real" sheetId="1"/></sheets></workbook>';
+    expect(parseWorkbook(xml).sheets.map(sheet => sheet.name)).toEqual(['Real']);
+  });
+
+  it('lets an inner declaration shadow an outer one and restores it afterwards', () => {
+    const xml =
+      `<workbook xmlns="${NS}"><extLst xmlns="urn:other"><sheets><sheet name="Shadowed"/></sheets></extLst>` +
+      '<sheets><sheet name="Real" sheetId="1"/></sheets></workbook>';
+    expect(parseWorkbook(xml).sheets.map(sheet => sheet.name)).toEqual(['Real']);
   });
 });
 

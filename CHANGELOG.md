@@ -51,6 +51,8 @@ All notable changes to this project will be documented in this file.
   date system or the style sheet's number formats and cell formats: only elements in the part's own namespace count,
   where the schema puts them. Excel skips such content, so a file could show an importer sheets or dates a reviewer never saw
   (`EC-FOREIGN-NAMESPACE-ELEMENTS`).
+  A workbook or styles part with more than 256 namespace declarations in scope at once is `LIMIT_EXCEEDED`
+  (`EC-NAMESPACE-DECLARATION-FLOOD`).
 - A relationship type is matched exactly, in the Transitional, Strict or OPC namespace. A custom type that merely
   ended in `/relationships/officeDocument`, `/styles` or `/sharedStrings` could point the reader at a different
   workbook, styles or shared-string part than Excel opens (`EC-REL-TYPE-FOREIGN-NAMESPACE`).
