@@ -17,10 +17,6 @@ of the same, where SheetJS throws `RangeError: Invalid string length`. (Those ru
 table, before inline strings became the default.) The whole browser entry is 29.0 KB brotli with no dependencies.
 [Streaming and memory](./streaming-and-memory.md) has the numbers and the method.
 
-:::info
-The library is at 0.1 on npm, and the API may still shift before 1.0. `CHANGELOG.md` records every release.
-:::
-
 ## What it is for
 
 Exporting and importing tabular data — query results, record loads, report extracts — in files that have to open

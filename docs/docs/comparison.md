@@ -149,8 +149,8 @@ Being honest about the other direction. There are no formulas, charts, pivot tab
 hyperlinks, conditional formatting or data validation, on either side. You cannot open a workbook, change three
 cells and save it — reading and writing are separate operations, and unknown parts are not preserved. Number
 formats are stored but never rendered, so there is no display text, only values. Rich text is flattened on read
-and cannot be written. `.xls`, `.xlsb`, `.ods` and CSV are detected and named, never parsed. And it is pre-1.0,
-with one maintaining organisation.
+and cannot be written. `.xls`, `.xlsb`, `.ods` and CSV are detected and named, never parsed. And it has one
+maintaining organisation.
 
 The full list is [`research/07-reference-architecture.md`](https://github.com/jetstreamapp/simple-excel/blob/main/research/07-reference-architecture.md) §9.
 
