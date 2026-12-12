@@ -21,27 +21,29 @@
     "@mdx-js/react": "^3.1.1",
     "clsx": "^2.1.1",
     "prism-react-renderer": "^2.4.1",
-    "react": "^19.3.0",
-    "react-dom": "^19.3.0"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@docusaurus/faster": "^3.10.2",
     "@docusaurus/module-type-aliases": "^3.10.2",
     "@docusaurus/tsconfig": "^3.10.2",
     "@docusaurus/types": "^3.10.2",
-    "@types/react": "^19.3.0",
-    "docusaurus-plugin-llms": "^0.6.0",
+    "@types/react": "^19.3.3",
+    "docusaurus-plugin-llms": "^0.7.0",
     "typescript": "^7.0.2"
   },
   "overrides": {
     "js-yaml@^3": {
       "argparse": "^2.0.1"
     },
+    "css-what": "^8.1.0",
     "minimatch@^9": "^9.0.9",
     "postcss-selector-parser": "^7.1.6",
     "serialize-javascript": "^7.0.5",
     "tinypool": "^2.1.2",
     "uuid": "^11.1.1",
+    "websocket-driver": "^0.8.3",
     "yaml@^2": "^2.8.3"
   },
   "browserslist": {
